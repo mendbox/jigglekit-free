@@ -54,6 +54,21 @@ def _m4(m):
     return np.array(m, dtype=np.float64)        # mathutils.Matrix -> rows
 
 
+def chain_joints(bones, names):
+    """Where the swinging end of every bone of a chain is in the rest pose, armature space (1.0.2):
+    sim.chain_tips on the bones `names` (root first) of Armature.bones; the head of the last bone's only child
+    is the end joint. Returns (tips (n,3), moved (n,) bool); moved = the bone's tail is not on the chain (a rig
+    whose bones do not point at the next bone) and the next joint is used instead."""
+    H = np.array([bones[n].head_local for n in names], dtype=np.float64).reshape(-1, 3)
+    T = np.array([bones[n].tail_local for n in names], dtype=np.float64).reshape(-1, 3)
+    end = None
+    if len(names) > 1:
+        kids = bones[names[-1]].children
+        if len(kids) == 1:
+            end = np.array(kids[0].head_local, dtype=np.float64)
+    return sim.chain_tips(H, T, end)
+
+
 class ArmRT:
     def __init__(self, ob, chains, colliders=(), substeps=2, gravity_vector=(0.0, 0.0, -9.81), time_scale=1.0,
                  max_catchup=3, tag='DATA', rest_q=None):
@@ -75,8 +90,12 @@ class ArmRT:
                 where[n] = (ci, bi)
         ext_keys = []
         mchains = []
+        tips_all, moved_all = [], []
         for ci, c in enumerate(chains):
             lengths, rrest = [], []
+            tips, moved = chain_joints(ob.data.bones, c['bones'])
+            tips_all.extend(tips)
+            moved_all.extend(moved)
             for bi, n in enumerate(c['bones']):
                 pb = pbs[n]
                 b = pb.bone
@@ -104,8 +123,14 @@ class ArmRT:
                 parent = ('ext', ext_keys.index(ekey))
             mc = {k: v for k, v in c.items() if k != 'bones'}
             mc.update(lengths=lengths, rrest=rrest, parent=parent)
+            if moved.any():       # bones that do not point along the chain swing the next joint (sim.chain_tips)
+                mc['arms'] = [_m4(pbs[n].bone.matrix_local)[:3, :3].T
+                              @ (tips[bi] - np.array(pbs[n].bone.head_local, dtype=np.float64)) if moved[bi] else None
+                              for bi, n in enumerate(c['bones'])]
             mchains.append(mc)
         self.ext_keys = ext_keys
+        self.tips = np.array(tips_all, dtype=np.float64).reshape(-1, 3)      # rest pose, armature space
+        self.moved = np.array(moved_all, dtype=bool)
         self.model = sim.Model(mchains, len(ext_keys), substeps=substeps)
         self.state = sim.State(self.model.N, self.model.n_ext)
         self.sim_idx = np.array([index[n] for n in sim_names], dtype=np.int64)
@@ -126,7 +151,10 @@ class ArmRT:
                                            shape='SPHERE'))
                 continue
             pb = pbs[c['bone']]
-            self.colliders.append(dict(i=index[c['bone']], len=pb.bone.length, r=float(c['radius']),
+            ax = np.array(c.get('axis', (0.0, 0.0, 0.0)), dtype=np.float64)
+            if not ax.any():                      # the bone's own axis; 'axis' (1.0.2): a limb that runs elsewhere
+                ax = np.array((0.0, pb.bone.length, 0.0))
+            self.colliders.append(dict(i=index[c['bone']], len=pb.bone.length, ax=ax, r=float(c['radius']),
                                        t0=float(c.get('t0', 0.0)),
                                        t1=float(c.get('t1', 1.0 if c.get('shape', 'CAPSULE') == 'CAPSULE' else 0.0)),
                                        off=np.array(c.get('offset', (0.0, 0.0, 0.0)), dtype=np.float64),
@@ -170,7 +198,7 @@ class ArmRT:
             return
         bones = ob.data.bones
         H = np.array([bones[n].head_local for n in self.sim_names], dtype=np.float64)
-        T = np.array([bones[n].tail_local for n in self.sim_names], dtype=np.float64)
+        T = self.tips
         pbs = ob.pose.bones
         A = np.full((len(self.colliders), 3), np.nan)
         B = A.copy()
@@ -178,9 +206,9 @@ class ArmRT:
             if c['i'] < 0:
                 continue
             Mb = _m4(pbs[c['i']].bone.matrix_local)
-            A[j] = Mb[:3, :3] @ (c['off'] + (0.0, c['t0'] * c['len'], 0.0)) + Mb[:3, 3]
+            A[j] = Mb[:3, :3] @ (c['off'] + c['t0'] * c['ax']) + Mb[:3, 3]
             B[j] = A[j] if c['shape'] == 'SPHERE' else \
-                Mb[:3, :3] @ (c['off'] + (0.0, c['t1'] * c['len'], 0.0)) + Mb[:3, 3]
+                Mb[:3, :3] @ (c['off'] + c['t1'] * c['ax']) + Mb[:3, 3]
         m.set_rest(T, 0.5 * (H + T), A, B)
 
     def set_rest_spheres(self, ob, chains, index):
@@ -196,14 +224,16 @@ class ArmRT:
         i = 0
         for c in chains:
             cc = c.get('contacts')
-            R = REST_SPHERE * sum(bones[n].length for n in c['bones'])
+            i0 = i
+            R = REST_SPHERE * sum(float(np.linalg.norm(self.tips[i0 + j] - np.array(bones[n].head_local)))
+                                  if self.moved[i0 + j] else bones[n].length for j, n in enumerate(c['bones']))
             for j, n in enumerate(c['bones']):
                 k = cc[j] if cc and j < len(cc) else None
                 if k is not None and k[0] in index and R > 0.0:
                     nrm = np.array(k[1], dtype=np.float64)
                     nrm /= max(float(np.linalg.norm(nrm)), 1e-300)
                     Mi = np.linalg.inv(_m4(bones[k[0]].matrix_local))
-                    ctr = np.array(bones[n].tail_local, dtype=np.float64) - nrm * R
+                    ctr = self.tips[i] - nrm * R
                     rows.append(i)
                     anchors.append(index[k[0]])
                     cloc.append(Mi[:3, :3] @ ctr + Mi[:3, 3])
@@ -281,12 +311,12 @@ class ArmRT:
                 R[j] = c['r'] * abs(np.linalg.det(Mo[:3, :3])) ** (1.0 / 3.0)
                 continue
             Mb = mw @ _m4(pbs[c['i']].matrix)
-            a = c['off'] + (0.0, c['t0'] * c['len'], 0.0)
+            a = c['off'] + c['t0'] * c['ax']
             A[j] = Mb[:3, :3] @ a + Mb[:3, 3]
             if c['shape'] == 'SPHERE':
                 B[j] = A[j]
             else:
-                b = c['off'] + (0.0, c['t1'] * c['len'], 0.0)
+                b = c['off'] + c['t1'] * c['ax']
                 B[j] = Mb[:3, :3] @ b + Mb[:3, 3]
             R[j] = c['r'] * abs(np.linalg.det(Mb[:3, :3])) ** (1.0 / 3.0)
         fps = scene.render.fps / scene.render.fps_base

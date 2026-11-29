@@ -653,7 +653,9 @@ def measure_radii(arm, chain_id, cache=None):
     if ch is None or len(names) < 2:
         return None
     db = arm.data.bones
-    J = np.array([np.array(db[names[0]].head_local)] + [np.array(db[n].tail_local) for n in names])
+    from . import runtime
+    tips, moved = runtime.chain_joints(db, names)     # bones that do not point along the chain: the next joint
+    J = np.array([np.array(db[names[0]].head_local, dtype=np.float64)] + list(tips))
     Ps, Ws, body = [], [], []
     for ob, A, groups in mesh_weights(arm, {} if cache is None else cache):
         on_chain = np.zeros(len(A), dtype=bool)
@@ -677,8 +679,9 @@ def measure_radii(arm, chain_id, cache=None):
         return None
     reach = weights.joint_radii(P, W, J, thin=False)
     cc = measure_contact(arm, names, J, reach, body)
-    for n, r, c in zip(names, rr, cc):
+    for n, r, c, mv in zip(names, rr, cc, moved):
         jb = arm.pose.bones[n].jigglekit
+        jb.joint = bool(mv)
         jb.radius = float(r)
         jb.contact_bone = ids.ensure_bone_id(arm.pose.bones[c[0]]) if c else ""
         jb.contact_n = c[1] if c else (0.0, 0.0, 0.0)
@@ -1072,7 +1075,9 @@ def plan_paint(ob, ui):
             raise CreateError(whole_part_error(ui.limit_ratio, sums, "chain", active_hint=False))
     Mx = _np(arm.matrix_world.inverted()) @ _np(ob.matrix_world)
     A = regions.transform(co, Mx)
-    J = np.array([np.array(db[names[0]].head_local)] + [np.array(db[n].tail_local) for n in names])
+    from . import runtime
+    J = np.array([np.array(db[names[0]].head_local, dtype=np.float64)]
+                 + list(runtime.chain_joints(db, names)[0]))      # the joints the bones swing (1.0.2)
     root = db[names[0]]
     parent = root.parent.name if root.parent is not None else None
     if parent is None:

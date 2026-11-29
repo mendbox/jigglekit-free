@@ -97,6 +97,9 @@ class JigglekitBone(bpy.types.PropertyGroup):
     contact_n: FloatVectorProperty(name="Contact Normal", size=3, default=(0.0, 0.0, 0.0), options={'HIDDEN'},
                                    override=OV, description="Direction from the body to the bone tail in the rest "
                                                             "pose, armature space (Rest Contact)")
+    joint: BoolProperty(name="Measured at the Joint", default=False, options={'HIDDEN'}, override=OV,
+                        description="The bone does not point at the next bone of its chain, and Mesh Radius and "
+                                    "Contact were measured along the line to the next joint (since 1.0.2)")
 
 
 # --------------------------------------------------------------------------------------------------------- chain
@@ -206,6 +209,11 @@ class JigglekitCollider(bpy.types.PropertyGroup):
                                 min=-10.0, max=10.0, update=bump, override=OV,
                                 description="Offset in bone-local axes (X side, Y along the bone, Z front) added "
                                             "to both capsule ends")
+    axis: FloatVectorProperty(name="Axis", size=3, default=(0.0, 0.0, 0.0), options={'HIDDEN'}, update=bump,
+                              override=OV,
+                              description="Line the collider runs along, from the bone head, in bone-local axes "
+                                          "(Start 0 to End 1). Zero = the bone itself. Auto Colliders sets it for "
+                                          "a bone that does not point along its limb")
 
 
 # ------------------------------------------------------------------------------------------------------ armature

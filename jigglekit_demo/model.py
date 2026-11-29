@@ -274,12 +274,17 @@ def collect(ob, cap=True):
             notes.append("Bone %s is in the chain of the IK constraint on %s: IK overrides the jiggle. Jiggle "
                          "bones should not be part of an IK chain." % (n, owner_name))
         d = {k: getattr(ch, k) for k in SIM_KEYS}
+        # A bone that does not point along its chain swings the next joint (runtime.chain_joints, 1.0.2). What
+        # 1.0.1 measured around such a bone (radius, contact) was measured around its own axis, off the strand:
+        # not used until it is measured again (PoseBone.jigglekit.joint).
+        stale = [bool(mv) and not pbs[n].jigglekit.joint
+                 for n, mv in zip(names, runtime.chain_joints(ob.data.bones, names)[1])]
         if ch.mesh_radius:        # radius measured around each bone (Create, Weights for Selection); 0 = not measured
-            rr = [pbs[n].jigglekit.radius for n in names]
+            rr = [0.0 if old else pbs[n].jigglekit.radius for n, old in zip(names, stale)]
             if max(rr) > 0.0:
                 d['radii'] = [r if r > 0.0 else ch.radius for r in rr]
         if ch.rest_contact and ch.collide:      # rest spheres: bones that lie on the body in the rest pose
-            cc = [contact_of(pbs[n], by_bid, sim_all) for n in names]
+            cc = [None if old else contact_of(pbs[n], by_bid, sim_all) for n, old in zip(names, stale)]
             if any(cc):
                 d['contacts'] = cc
         d['bones'] = names
@@ -318,6 +323,7 @@ def collect(ob, cap=True):
             continue
         colliders.append(dict(bone=pb.name, radius=col.radius, shape=col.shape, t0=col.t0,
                               t1=col.t1 if col.shape == 'CAPSULE' else col.t0, offset=tuple(col.offset),
+                              axis=tuple(col.axis),
                               name=col.name))
     if override_unsaved(ob):
         notes.append(OVERRIDE_NOTE)

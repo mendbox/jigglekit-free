@@ -7,7 +7,7 @@ the bone axis, at most 2 * bone length. Fewer than 8 vertices: 0.25 * bone lengt
 import bpy
 import numpy as np
 
-from . import ids, model, regions
+from . import ids, model, regions, sim
 from .create_ops import write_result
 
 MIN_VERTS = 8
@@ -27,7 +27,24 @@ class ColliderError(Exception):
     pass
 
 
-def add_collider(ob, pb, shape='CAPSULE', radius=None, t0=0.0, t1=1.0):
+def limb_axis(bone):
+    """The line a body bone's limb runs along, armature space, from the bone head (1.0.2), or None = the bone
+    itself. Rigs from other programs have bones that point across their limb (a thigh bone pointing forward):
+    when the bone has exactly one child and its own axis is more than 30 degrees (sim.ARM_ALIGN) off the line
+    from its head to that child's head, that line is the limb. Several children or none: nothing to go by."""
+    kids = bone.children
+    if len(kids) != 1:
+        return None
+    h = np.array(bone.head_local, dtype=np.float64)
+    v = np.array(kids[0].head_local, dtype=np.float64) - h
+    a = np.array(bone.tail_local, dtype=np.float64) - h
+    la, lv = float(np.linalg.norm(a)), float(np.linalg.norm(v))
+    if la <= 1e-9 or lv <= 1e-3 * la or float(a @ v) >= sim.ARM_ALIGN * la * lv:
+        return None
+    return v
+
+
+def add_collider(ob, pb, shape='CAPSULE', radius=None, t0=0.0, t1=1.0, axis=None):
     """New collider on a bone. Raises ColliderError when the armature cannot store it (a library override on
     Blender 5.x); nothing is written in that case (the entry is added before the bone gets an ID)."""
     jk = ob.jigglekit
@@ -43,6 +60,8 @@ def add_collider(ob, pb, shape='CAPSULE', radius=None, t0=0.0, t1=1.0):
     c.shape = shape
     c.bone_id = ids.ensure_bone_id(pb)
     c.radius = max(1e-4, radius if radius is not None else 0.25 * pb.bone.length)
+    if axis is not None:                      # armature space -> the bone's own axes
+        c.axis = np.array(pb.bone.matrix_local, dtype=np.float64)[:3, :3].T @ np.asarray(axis, dtype=np.float64)
     if shape == 'SPHERE':
         c.t0 = c.t1 = 0.5 if t0 == 0.0 and t1 == 1.0 else t0
     else:
@@ -64,11 +83,12 @@ def meshes_for(ob, context, active_only):
     return out
 
 
-def measure_radius(ob, meshes, bone, min_weight):
-    """(radius or None, vertex count) for one bone, from the rest-pose mesh coordinates."""
+def measure_radius(ob, meshes, bone, min_weight, axis=None):
+    """(radius or None, vertex count) for one bone, from the rest-pose mesh coordinates. axis: the limb line
+    from the bone head (limb_axis) instead of the bone itself."""
     h = np.array(bone.head_local)
     t = np.array(bone.tail_local)
-    ab = t - h
+    ab = t - h if axis is None else np.asarray(axis, dtype=np.float64)
     L2 = float(ab @ ab)
     rho = []
     for me_ob in meshes:
@@ -104,19 +124,20 @@ def colliders_from_bones(context, ob, names, ui):
         if simulated_or_child(ob, pb):
             msgs.append("Bone %s: collider bone is simulated or is a child of a simulated bone; skipped." % n)
             continue
-        L = pb.bone.length
+        axis = limb_axis(pb.bone)
+        L = pb.bone.length if axis is None else float(np.linalg.norm(axis))
         if not meshes:
             msgs.append("No mesh uses this armature; used 0.25 × bone length.")
             R = 0.25 * L
         else:
-            med, cnt = measure_radius(ob, meshes, pb.bone, ui.collider_min_weight)
+            med, cnt = measure_radius(ob, meshes, pb.bone, ui.collider_min_weight, axis)
             if med is None:
                 msgs.append("Bone %s: fewer than 8 measured vertices; used fallback radius." % n)
                 R = 0.25 * L
             else:
                 R = min(ui.collider_margin * med, 2.0 * L)
         try:
-            c = add_collider(ob, pb, shape=ui.collider_shape, radius=R)
+            c = add_collider(ob, pb, shape=ui.collider_shape, radius=R, axis=axis)
         except ColliderError as e:
             msgs.append(str(e))
             break

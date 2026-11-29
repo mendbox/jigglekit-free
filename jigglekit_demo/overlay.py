@@ -71,9 +71,11 @@ def world_colliders(ob):
         if pb is None:
             continue
         Mb = mw @ np.array(pb.matrix, dtype=np.float64)
-        L = pb.bone.length
-        a = Mb[:3, :3] @ (off + (0.0, c.t0 * L, 0.0)) + Mb[:3, 3]
-        b = a if c.shape == 'SPHERE' else Mb[:3, :3] @ (off + (0.0, c.t1 * L, 0.0)) + Mb[:3, 3]
+        ax = np.array(c.axis, dtype=np.float64)
+        if not ax.any():
+            ax = np.array((0.0, pb.bone.length, 0.0))
+        a = Mb[:3, :3] @ (off + c.t0 * ax) + Mb[:3, 3]
+        b = a if c.shape == 'SPHERE' else Mb[:3, :3] @ (off + c.t1 * ax) + Mb[:3, 3]
         out.append((a, b, c.radius * abs(np.linalg.det(Mb[:3, :3])) ** (1.0 / 3.0)))
     return out
 

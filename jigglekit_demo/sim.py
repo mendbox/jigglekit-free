@@ -38,6 +38,48 @@ REST_FRICTION = 0.8          # share of the sliding along a rest sphere that is 
 FRICTION_RATE = 48.0         # ... per substep 1 - (1 - REST_FRICTION) ** (FRICTION_RATE * dt): the same at every fps
 REST_SLACK = 1e-6            # Rest Contact: the allowed distance is this much (relative and in units) under rest
 BUCKLE_SEED = 0.05           # weight of the bone's own Z axis in the bow direction (a straight strand along gravity)
+ARM_ALIGN = math.cos(math.radians(30.0))    # chain_tips: a bone further than this off the line to the next joint
+REST_TANGENT = 0.5           # Rest Contact: a bone lies ON a collider when |surface normal . bone direction| is at
+                             # most this (30 degrees off the surface; create_ops.CONTACT_TANGENT); a steeper bone
+                             # stands on it or sticks out of it (_rest_limit)
+
+
+def chain_tips(H, T, end=None):
+    """Where the swinging end (the particle) of every bone of a chain is, in armature rest space (1.0.2).
+
+    H, T (n,3): heads and tails of the chain bones, root first. A Blender bone normally points at the next bone
+    of its chain, and its tail is that end. Rigs from other programs (FBX, game rigs) often have bones that point
+    somewhere else, across the chain or into the body, with the next bone parented at an offset; the tail of
+    such a bone is not on the strand at all. Swinging it turns the rest of the chain about the chain's own line (a
+    twist) instead of bending it, and the collision points sit inside the body. So a bone whose axis is more than
+    30 degrees (ARM_ALIGN) off the line from its head to the head of the next chain bone swings that joint
+    instead. The last bone has no next joint: when the bone before it was moved, 'end' (the head of its only
+    child bone, or None) is used the same way, and without a child the line of the joint before it is continued
+    straight by the same spacing. Bones that point along the chain, chains of connected bones and single bones
+    are returned unchanged. Returns (tips (n,3), moved (n,) bool)."""
+    H = np.asarray(H, dtype=np.float64).reshape(-1, 3)
+    tips = np.array(T, dtype=np.float64).reshape(-1, 3)
+    n = len(H)
+    moved = np.zeros(n, dtype=bool)
+    if n < 2:
+        return tips, moved
+    for j in range(n):
+        axis = tips[j] - H[j]
+        if j < n - 1:
+            v = H[j + 1] - H[j]
+        elif not moved[j - 1]:
+            continue                                  # the chain points along its bones: the last one too
+        elif end is not None:
+            v = np.asarray(end, dtype=np.float64) - H[j]
+        else:
+            v = H[j] - H[j - 1]
+        la, lv = float(np.sqrt(axis @ axis)), float(np.sqrt(v @ v))
+        if la <= 1e-9 or lv <= 1e-3 * la:
+            continue
+        if float(axis @ v) < ARM_ALIGN * la * lv:
+            tips[j] = H[j] + v
+            moved[j] = True
+    return tips, moved
 
 
 class Model:
@@ -62,14 +104,21 @@ class Model:
         self.collide = np.zeros(N, dtype=bool)
         self.rest_contact = np.zeros(N, dtype=bool)
         self.rest_p = self.rest_m = None             # set_rest(): rest-pose distances, armature units
+        self.steep_p = self.steep_m = None           # set_rest(): the bone does not lie on that collider
+        self.arm = np.zeros((N, 3))                  # head -> particle in the bone's own rest frame
+        self.has_arm = False                         # some bone swings a joint that is not its tail (chain_tips)
         for ci, c in enumerate(chains):
             p = dict(CHAIN_DEFAULTS)
             p.update({k: v for k, v in c.items() if k in CHAIN_DEFAULTS})
             radii = c.get('radii')                       # per bone (measured from the mesh) instead of radius
             n = lens[ci]
             s0 = int(start[ci])
-            total = float(sum(float(x) for x in c['lengths']))
-            lmax = max((float(x) for x in c['lengths']), default=0.0)
+            # 'arms' (1.0.2, optional): per bone None or the vector head -> particle in the bone's rest frame, for
+            # the bones whose tail is not on the chain (chain_tips). Its length is the bone's length here.
+            arms = c.get('arms') or [None] * n
+            blen = [float(x) if a is None else float(np.linalg.norm(a)) for x, a in zip(c['lengths'], arms)]
+            total = float(sum(blen))
+            lmax = max(blen, default=0.0)
             # Chain factor (chain-aware spring and damping). The spring, gravity and the parent's motion all act on
             # the tail as a distance, so a long bone bends a smaller angle than a short one for the same push, and
             # every bone adds its swing to the swing of the bones above it: with the same per-bone values a chain
@@ -85,14 +134,19 @@ class Model:
             # slider values.
             cf = min(CHAIN_COUNT_MAX, max(CHAIN_COUNT_MIN, total / lmax)) / CHAIN_REF_BONES \
                 if n > 1 and lmax > 1e-12 else 1.0
-            last_head = total - float(c['lengths'][-1]) if n > 1 else 0.0
+            last_head = total - blen[-1] if n > 1 else 0.0
             head = 0.0
             for j in range(n):
                 i = s0 + j
                 rr = np.asarray(c['rrest'][j], dtype=np.float64)
                 self.rrest_R[i] = rr[:3, :3]
                 self.rrest_t[i] = rr[:3, 3]
-                self.length[i] = float(c['lengths'][j])
+                self.length[i] = blen[j]
+                if arms[j] is None:
+                    self.arm[i] = (0.0, blen[j], 0.0)
+                else:
+                    self.arm[i] = np.asarray(arms[j], dtype=np.float64)
+                    self.has_arm = True
                 # position of the bone's head along the chain, 0 at the first bone, 1 at the last (by length;
                 # equal bones: j / (n - 1))
                 u = (head / last_head if last_head > 1e-12 else j / (n - 1)) if n > 1 else 0.0
@@ -156,20 +210,39 @@ class Model:
         armature space. In step() a bone of a chain with rest_contact that is near a collider in the rest pose
         keeps at least this distance from it and is never pushed further than it (_rest_limit). A strand that
         lies on the body in the rest pose keeps lying there (it is not pushed off by a large radius) and cannot
-        go deeper than it was modelled. Chains without rest_contact: as in 1.0.0."""
+        go deeper than it was modelled. Chains without rest_contact: as in 1.0.0.
+
+        1.0.2: that holds for a bone that LIES on the collider, along its surface. A bone that stands on the
+        surface or sticks out of the collider (the first bone of a tail in a pelvis or thigh capsule, a hair
+        root in the head: |surface normal . bone direction| > REST_TANGENT, steep_p / steep_m) cannot keep its
+        rest distance: every swing brings its tail closer, so the rest distance froze it, and two colliders on
+        both sides of a tail root locked the tail sideways. For such a pair the collider is a plain collider
+        when the point is outside it in the rest pose, and is skipped when the point is inside (the hinge is
+        in the body; there is nowhere to push the bone to). See _rest_limit."""
         self.rest_p = self.rest_m = None
+        self.steep_p = self.steep_m = None
         C = len(col_a)
         if not C or not self.N or not self.rest_contact.any():
             return
-        out = []
+        A = np.asarray(col_a, dtype=np.float64)
+        AB, inv = collide.segments(A, np.asarray(col_b, dtype=np.float64))
+        tails = np.asarray(tails, dtype=np.float64)
+        mids = np.asarray(mids, dtype=np.float64)
+        u = _normalize(tails - mids)                         # bone direction, head -> tail
+        out, steep = [], []
         for X in (tails, mids):
-            d = collide.distance(np.asarray(X, dtype=np.float64), np.asarray(col_a, dtype=np.float64),
-                                 np.asarray(col_b, dtype=np.float64))
+            with np.errstate(invalid='ignore'):
+                dv = X[:, None, :] - collide.closest(X, A, AB, inv)
+                d = np.sqrt(np.einsum('ncj,ncj->nc', dv, dv))
+                cosn = np.abs(np.einsum('ncj,nj->nc', dv, u)) / np.maximum(d, 1e-300)
+            st = cosn > REST_TANGENT                         # NaN (object collider): False
             d = d * (1.0 - REST_SLACK) - REST_SLACK          # a pose exactly at rest is not a contact
             d[~np.isfinite(d)] = np.inf
             d[~self.rest_contact] = np.inf
             out.append(d[self.perm])
+            steep.append(st[self.perm])
         self.rest_p, self.rest_m = out
+        self.steep_p, self.steep_m = steep
 
     def _layout(self, lens, start):
         """Internal bone order for step(): wave by wave, bone index by bone index, and inside a wave the chains
@@ -201,6 +274,7 @@ class Model:
         is_parent = np.zeros(N + self.n_ext, dtype=bool)
         is_parent[par_i] = True
         self.i_length = self.length[perm]
+        self.i_arm = self.arm[perm]
         self.i_rrest_R = np.ascontiguousarray(self.rrest_R[perm])
         self.i_rrest_t = self.rrest_t[perm]
         self.i_k = self.k[perm]
@@ -412,7 +486,7 @@ def reset(m, st, fr):
         Rp, tp = R_all[par], t_all[par]
         Ra = np.matmul(Rp, Rl[idx])
         H = _mv(Rp, tl[idx]) + tp
-        T = H + Ra[:, :, 1] * m.length[idx][:, None]
+        T = H + (_mv(Ra, m.arm[idx]) if m.has_arm else Ra[:, :, 1] * m.length[idx][:, None])
         R_all[idx] = Ra
         t_all[idx] = H
         st.H[idx] = H
@@ -469,7 +543,10 @@ def step(m, st, fr, n_frames=1):
     LL = np.empty((N, 3, 5))
     np.matmul(m.i_rrest_R, banim[:, :3, :], out=LL[:, :, :4])
     LL[:, :, 3] += m.i_rrest_t
-    np.multiply(LL[:, :, 1], m.i_length[:, None], out=LL[:, :, 4])
+    if m.has_arm:
+        LL[:, :, 4] = _mv(LL[:, :, :3], m.i_arm)
+    else:
+        np.multiply(LL[:, :, 1], m.i_length[:, None], out=LL[:, :, 4])
     LL[:, :, 4] += LL[:, :, 3]
     Rc, tc, big, lc = _ext_interp_setup(st, fr)
     Rp0, tp0 = st.ext_R, st.ext_t
@@ -483,8 +560,8 @@ def step(m, st, fr, n_frames=1):
         lim_p = collide.limits(radius, col_r)
         lim_m = lim_p
         if m.rest_p is not None and m.rest_p.shape[1] == C:
-            lim_m = _rest_limit(lim_p, m.rest_m * fr.scale)
-            lim_p = _rest_limit(lim_p, m.rest_p * fr.scale)
+            lim_m = _rest_limit(lim_p, m.rest_m * fr.scale, m.steep_m)
+            lim_p = _rest_limit(lim_p, m.rest_p * fr.scale, m.steep_p)
         near_rows = _near_bones(m, st, fr, LL, Rc, tc, big, lc)
         if near_rows is None:
             use_col = False                               # no collider can reach any chain in this step
@@ -659,12 +736,18 @@ def _rest_friction(P, Pold, shift, C, R, dC, H, L, mu):
     P[on] = H[on] + v * (L[on] / np.maximum(np.sqrt(np.einsum('nj,nj->n', v, v)), 1e-300))[:, None]
 
 
-def _rest_limit(lim, rest):
+def _rest_limit(lim, rest, steep=None):
     """Rest Contact: the allowed distance bone - collider axis. Where the bone is within REST_REACH x (collider
     radius + bone radius) of the axis in the rest pose it is the rest distance: the bone lies on that collider
     (or in it, or just off it: capsules are smaller than the body they stand for), it is not pushed away from
-    there and never comes closer. Further away at rest: radius + radius as always."""
-    return np.where(rest < REST_REACH * lim, rest, lim)
+    there and never comes closer. Further away at rest: radius + radius as always.
+    steep (1.0.2, Model.set_rest): pairs where the bone does not lie on the collider but stands on it or sticks
+    out of it. Outside in the rest pose: radius + radius (a plain collider). Inside in the rest pose: 0, no
+    collision of that point with that collider."""
+    out = np.where(rest < REST_REACH * lim, rest, lim)
+    if steep is not None and steep.any():
+        out = np.where(steep, np.where(rest < lim, 0.0, lim), out)
+    return out
 
 
 def _buckle(Pold, V, dt, H, L, Ra, g_hat, gain):
