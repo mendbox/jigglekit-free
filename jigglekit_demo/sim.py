@@ -39,6 +39,8 @@ FRICTION_RATE = 48.0         # ... per substep 1 - (1 - REST_FRICTION) ** (FRICT
 REST_SLACK = 1e-6            # Rest Contact: the allowed distance is this much (relative and in units) under rest
 BUCKLE_SEED = 0.05           # weight of the bone's own Z axis in the bow direction (a straight strand along gravity)
 ARM_ALIGN = math.cos(math.radians(30.0))    # chain_tips: a bone further than this off the line to the next joint
+REST_TURN = math.cos(math.radians(60.0))   # Rest Contact, 1.0.3: a rest sphere is off while its body bone is turned
+                             # further than this from where it was at rest, seen from the chain bone (step, _rest_patch)
 REST_TANGENT = 0.5           # Rest Contact: a bone lies ON a collider when |surface normal . bone direction| is at
                              # most this (30 degrees off the surface; create_ops.CONTACT_TANGENT); a steeper bone
                              # stands on it or sticks out of it (_rest_limit)
@@ -338,10 +340,12 @@ class Frame:
     """Inputs of one frame (read from the evaluated armature by runtime.py, or made by tests).
     ext (E,4,4): world matrices of external parents; banim (N,4,4): matrix_basis of simulated bones;
     q_anim (N,4): their authored quaternions (w, x, y, z); colliders: col_a, col_b (C,3) world points and
-    col_r (C,) world radii; scale: uniform world scale; gravity (3,) in BU/s^2; rs_c, rs_r: rest spheres."""
+    col_r (C,) world radii; scale: uniform world scale; gravity (3,) in BU/s^2; rs_c, rs_r: rest spheres,
+    rs_n, rs_cos, rs_h: their patches."""
 
     def __init__(self, ext, banim, q_anim, col_a=None, col_b=None, col_r=None, scale=1.0,
-                 gravity=(0.0, 0.0, 0.0), fps=24.0, time_scale=1.0, rs_c=None, rs_r=None):
+                 gravity=(0.0, 0.0, 0.0), fps=24.0, time_scale=1.0, rs_c=None, rs_r=None, rs_n=None, rs_cos=None,
+                 rs_h=None, rs_hd=None, rs_nb=None):
         self.ext = np.asarray(ext, dtype=np.float64).reshape(-1, 4, 4)
         self.banim = np.asarray(banim, dtype=np.float64).reshape(-1, 4, 4)
         self.q_anim = np.asarray(q_anim, dtype=np.float64).reshape(-1, 4)
@@ -357,6 +361,15 @@ class Frame:
         # (N,3) and radius (N,), radius 0 = none. None = no bone has one.
         self.rs_c = None if rs_c is None else np.asarray(rs_c, dtype=np.float64).reshape(-1, 3)
         self.rs_r = None if rs_r is None else np.asarray(rs_r, dtype=np.float64).ravel()
+        # 1.0.3, the patch of each sphere that is body (_rest_patch): world unit normal of the sphere at the
+        # place where the tail lies at rest rs_n (N,3), the cosine of the angle from that normal, seen from the
+        # centre, the patch reaches to rs_cos (N,), and how deep under the surface it reaches rs_h (N,).
+        # rs_n None = the whole sphere (1.0.1, 1.0.2).
+        self.rs_n = None if rs_n is None or rs_c is None else np.asarray(rs_n, dtype=np.float64).reshape(-1, 3)
+        self.rs_cos = None if self.rs_n is None else np.asarray(rs_cos, dtype=np.float64).ravel()
+        self.rs_h = None if self.rs_n is None else np.asarray(rs_h, dtype=np.float64).ravel()
+        self.rs_hd = None if self.rs_n is None else np.asarray(rs_hd, dtype=np.float64).ravel()
+        self.rs_nb = None if self.rs_n is None else np.asarray(rs_nb, dtype=np.float64).reshape(-1, 3)
 
 
 class State:
@@ -573,6 +586,11 @@ def step(m, st, fr, n_frames=1):
         if not m.identity:
             rs_r, rs_c1, rs_c0 = rs_r[perm], rs_c1[perm], rs_c0[perm]
         rs_d = rs_c1 - rs_c0
+        rs_p = None                                        # the patch of each sphere: (normal, cosine, depth)
+        if getattr(fr, 'rs_n', None) is not None:
+            rs_p = (fr.rs_n, fr.rs_cos, fr.rs_h, fr.rs_hd, fr.rs_nb)
+            if not m.identity:
+                rs_p = tuple(x[perm] for x in rs_p)
         rs_on = [bool(rs_r[bt['sl']].any()) for bt in m.batches]
     if m.identity:
         P, V, Tprev = st.P, st.V, st.Tprev
@@ -648,12 +666,29 @@ def step(m, st, fr, n_frames=1):
             check = use_col and bt['collide'] and near_rows[sl].any()
             rsb = rs and rs_on[bi]
             touched = False
+            if rsb:
+                pat = None
+                if rs_p is not None:         # the patch of each sphere; a bone whose head is under it is let go
+                    hv = H - RC[sl]
+                    ne = _mv(Ra, rs_p[4][sl])    # the normal, had the body bone moved with this bone
+                    pat = (rs_p[0][sl], rs_p[1][sl], rs_p[2][sl],
+                           (np.einsum('nj,nj->n', hv, hv) >= np.maximum(rs_r[sl] - rs_p[3][sl], 0.0) ** 2)
+                           & (np.einsum('nj,nj->n', rs_p[0][sl], ne)
+                              >= REST_TURN * np.sqrt(np.einsum('nj,nj->n', ne, ne))))
             for _ in range(CONSTRAINT_PASSES):
+                # 1.0.3: the angle limit and the length come again after a push of the rest spheres. The spheres
+                # pushed after the limit and nothing brought the bone back: Rest Contact bent a bone past its
+                # Angle Limit. The spheres are still tested on the tail at its length, after the first
+                # projection, as in 1.0.2: tested on the tail as the integration left it (too long, too short),
+                # a contact was missed, the pass ended with "nothing moved" and the tail stayed in its sphere
+                # (Tanya's ponytail, 33 mm in the back instead of 11; check tanya_jump_path).
                 _limit_and_length(Pi, H, da, L, bt['cos'], bt['sin'])
                 nc = 0
-                Pr = Pi
                 if rsb:
-                    nc = _rest_spheres(Pi, RC[sl], rs_r[sl])
+                    nc = _rest_spheres(Pi, RC[sl], rs_r[sl], pat)
+                    if nc:
+                        _limit_and_length(Pi, H, da, L, bt['cos'], bt['sin'])
+                Pr = Pi
                 if check:
                     Pr, n2 = collide.resolve(H, Pi, radius[sl], A, AB, inv_ab2, col_r, bt['act'], lim_p[sl],
                                              lim_m[sl])
@@ -666,8 +701,18 @@ def step(m, st, fr, n_frames=1):
                 Pi[:] = H + _unit_rows(v, np.sqrt(np.einsum('nj,nj->n', v, v)), da) * L[:, None]
             if touched and REST_FRICTION > 0.0:
                 # Rest Contact, friction: a tail that lies on its rest sphere is carried along by the body
+                # (1.0.3: and stays within its Angle Limit; a bone that a collider holds past the limit, as in
+                # 1.0.0, is left there)
+                if check:
+                    free = np.einsum('nj,nj->n', da, Pi - H) < (bt['cos'] - 1e-9) * L
                 _rest_friction(Pi, Pold, keep[sl] * delta, RC[sl], rs_r[sl], rs_d[sl] * (1.0 / n_sub), H, L,
-                               1.0 - (1.0 - REST_FRICTION) ** (FRICTION_RATE * dt))
+                               1.0 - (1.0 - REST_FRICTION) ** (FRICTION_RATE * dt), pat)
+                if check and free.any():
+                    Q = Pi.copy()
+                    _limit_and_length(Q, H, da, L, bt['cos'], bt['sin'])
+                    Pi[~free] = Q[~free]
+                else:
+                    _limit_and_length(Pi, H, da, L, bt['cos'], bt['sin'])
             # 6. velocity from position
             np.subtract(Pi, Pold, out=Vi)
             Vi *= inv_dt
@@ -704,28 +749,41 @@ def step(m, st, fr, n_frames=1):
     return q
 
 
-def _rest_spheres(P, C, R):
+def _rest_patch(d, dist, R, pat):
+    """Rest Contact, 1.0.3: which tails are at the patch of their rest sphere that stands for the body. d (n,3)
+    tail - centre, dist (n,) its length, R (n,) radii, pat = (unit normal of the sphere at the rest place (n,3),
+    cosine (n,), depth (n,)) or None = the whole sphere. The patch is the part of the sphere around the place
+    where the tail lies at rest (angle from the normal, seen from the centre, up to the one with that cosine;
+    cosine -1 = all around) and the shell under it down to depth: a tail further in is on the other side of the
+    body part the sphere stands for, a tail beside it is where that body part is not."""
+    if pat is None:
+        return True
+    n, cosm, depth, head = pat
+    return head & (dist >= R - depth) & (np.einsum('nj,nj->n', d, n) >= cosm * dist)
+
+
+def _rest_spheres(P, C, R, pat=None):
     """Rest Contact, rest spheres: push the tails P (n,3) out of their own spheres (centre C (n,3), radius R (n,),
     0 = none), in place. Returns the number of contacts. The sphere of a bone touches the bone's tail in the
     rest pose from the side of the body (runtime.ArmRT.set_rest_spheres): the tail can slide along the body and
-    swing away from it, and never goes deeper than it lies at rest."""
+    swing away from it, and never goes deeper than it lies at rest. pat: _rest_patch."""
     d = P - C
     dist = np.sqrt(np.einsum('nj,nj->n', d, d))
     pen = R - dist
-    hit = pen > 0.0
+    hit = (pen > 0.0) & _rest_patch(d, dist, R, pat)
     if not hit.any():
         return 0
     P[hit] += d[hit] * (pen[hit] / np.maximum(dist[hit], 1e-300))[:, None]
     return int(hit.sum())
 
 
-def _rest_friction(P, Pold, shift, C, R, dC, H, L, mu):
+def _rest_friction(P, Pold, shift, C, R, dC, H, L, mu, pat=None):
     """Friction of the tails that touch their rest spheres at the end of a substep, in place: the part of the
     tail's motion along the sphere, relative to the sphere (the body it stands for), is cut by mu; the length is
     restored. Pold - shift is the tail at the start of the substep, dC the sphere's motion in the substep."""
     d = P - C
     dist = np.sqrt(np.einsum('nj,nj->n', d, d))
-    on = (R > 0.0) & (dist <= R * (1.0 + 1e-4))
+    on = (R > 0.0) & (dist <= R * (1.0 + 1e-4)) & _rest_patch(d, dist, R * (1.0 + 1e-4), pat)
     if not on.any():
         return
     n = d[on] / np.maximum(dist[on], 1e-300)[:, None]

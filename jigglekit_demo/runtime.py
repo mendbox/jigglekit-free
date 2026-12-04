@@ -13,6 +13,7 @@ cached frame with the same signature restores the pose and the swing state, so s
 playing on from there continues the swing; a jump to an uncached frame restarts on the animated pose. The cache is
 dropped with the runtime on every parameter change (version), cleared when an Action changes (ANIM, bumped by
 depsgraph_update_post) and not used while baking (recording)."""
+import math
 import statistics
 import time
 from collections import deque
@@ -31,6 +32,10 @@ SLOW_MS = 20.0             # above this median the panel suggests Bake (Pavel's 
 _REDRAW = [0.0]
 LOW_FPS_NOTE = "Frame rate is very low for stable simulation (under 6 fps or Time Scale over 3)."
 REST_SPHERE = 1.0          # radius of a rest sphere / length of its chain (set_rest_spheres)
+REST_PATCH = 1.0           # 1.0.3: a rest sphere stands for the body within this x (distance rest tail - axis of the
+                           # body bone) around the place where the bone lies at rest, and
+REST_DEPTH = 0.5           # ... down to this x that distance under the surface (the axis of the body bone)
+REST_HEAD = 0.5            # ... while the bone's head is at most this x bone length deeper in it than at rest
 COLLIDER_OFF = -1.0e9      # radius of a collider whose object is gone: no contact is possible (not a point at 0)
 HIST_FRAMES = 4            # results of the last integer frames kept for sub-frame evaluations (motion blur)
 RESCAN_CALLS = 48          # the armature list of a scene is rebuilt at least every this many handler calls
@@ -217,9 +222,16 @@ class ArmRT:
         that rides on that body bone and touches the bone's tail in the rest pose from the body's side: centre
         = rest tail - normal x radius. The tail stays out of it (sim._rest_spheres). The radius is the length of
         the chain (REST_SPHERE): flat enough to stand for a back or a shoulder under the strand, round enough
-        to let go when the strand hangs somewhere else (a deep bow)."""
+        to let go when the strand hangs somewhere else (a deep bow).
+
+        1.0.3: only the patch of that sphere under the bone is body. The whole sphere, as large as the chain is
+        long, rode on the body bone: with a strand that lies on an arm in the rest pose a raised arm swept a
+        sphere of half a metre through the hair and threw it (bends of 150 degrees with Angle Limit 110, no
+        colliders in the scene). The size of the body there is the distance d from the rest tail to the axis of
+        the body bone: the sphere acts within REST_PATCH x d of the rest place, sideways, and down to
+        REST_DEPTH x d under its surface (rs_n normal in the body bone, rs_cos, rs_depth; sim._rest_patch)."""
         self.rs_idx = np.zeros(0, dtype=np.int64)
-        rows, anchors, cloc, rad = [], [], [], []
+        rows, anchors, cloc, rad, nloc, cosm, depth, hdep, nbone = [], [], [], [], [], [], [], [], []
         bones = ob.data.bones
         i = 0
         for c in chains:
@@ -238,26 +250,54 @@ class ArmRT:
                     anchors.append(index[k[0]])
                     cloc.append(Mi[:3, :3] @ ctr + Mi[:3, 3])
                     rad.append(R)
+                    a = np.array(bones[k[0]].head_local, dtype=np.float64)
+                    ab = np.array(bones[k[0]].tail_local, dtype=np.float64) - a
+                    t = min(1.0, max(0.0, float((self.tips[i] - a) @ ab) / max(float(ab @ ab), 1e-300)))
+                    d = float(np.linalg.norm(self.tips[i] - a - t * ab))
+                    nloc.append(Mi[:3, :3] @ nrm)
+                    cosm.append(math.sqrt(1.0 - (REST_PATCH * d / R) ** 2) if REST_PATCH * d < R else -1.0)
+                    depth.append(min(REST_DEPTH * d, R))
+                    hj = self.tips[i0 + j - 1] if j else np.array(bones[n].head_local, dtype=np.float64)
+                    lj = float(np.linalg.norm(self.tips[i] - hj))
+                    hdep.append((R - float(np.linalg.norm(hj - ctr)), lj))
+                    nbone.append(_m4(bones[n].matrix_local)[:3, :3].T @ nrm)
                 i += 1
         if rows:
             self.rs_idx = np.array(rows, dtype=np.int64)
             self.rs_anchor = np.array(anchors, dtype=np.int64)
             self.rs_cloc = np.array(cloc)
             self.rs_rad = np.array(rad)
+            self.rs_nloc = np.array(nloc)
+            self.rs_cos = np.array(cosm)
+            self.rs_depth = np.array(depth)
+            self.rs_hdep = np.array(hdep)
+            self.rs_nbone = np.zeros((len(self.sim_names), 3))
+            self.rs_nbone[self.rs_idx] = np.array(nbone)
 
     def rest_spheres(self, pbs, mw):
-        """World centres (N,3) and radii (N,) of the rest spheres on the current pose, or (None, None)."""
+        """The rest spheres on the current pose as keyword arguments of sim.Frame: world centres rs_c (N,3),
+        radii rs_r (N,), and their patches: world normals rs_n (N,3), rs_cos (N,), depths rs_h (N,). {} = none."""
         if not len(self.rs_idx):
-            return None, None
+            return {}
         N = self.model.N
         C = np.zeros((N, 3))
         R = np.zeros(N)
+        Nw = np.zeros((N, 3))
+        H = np.zeros(N)
+        cosm = np.full(N, -1.0)
+        cosm[self.rs_idx] = self.rs_cos
+        Hd = np.zeros(N)
         for a in np.unique(self.rs_anchor):
             k = self.rs_anchor == a
             Mb = mw @ _m4(pbs[int(a)].matrix)
+            sc = abs(np.linalg.det(Mb[:3, :3])) ** (1.0 / 3.0)
             C[self.rs_idx[k]] = self.rs_cloc[k] @ Mb[:3, :3].T + Mb[:3, 3]
-            R[self.rs_idx[k]] = self.rs_rad[k] * abs(np.linalg.det(Mb[:3, :3])) ** (1.0 / 3.0)
-        return C, R
+            R[self.rs_idx[k]] = self.rs_rad[k] * sc
+            Nw[self.rs_idx[k]] = self.rs_nloc[k] @ Mb[:3, :3].T
+            H[self.rs_idx[k]] = self.rs_depth[k] * sc
+            Hd[self.rs_idx[k]] = (self.rs_hdep[k, 0] + REST_HEAD * self.rs_hdep[k, 1]) * sc
+        Nw /= np.maximum(np.sqrt(np.einsum('nj,nj->n', Nw, Nw)), 1e-300)[:, None]
+        return dict(rs_c=C, rs_r=R, rs_n=Nw, rs_cos=cosm, rs_h=H, rs_hd=Hd, rs_nb=self.rs_nbone)
 
     # ------------------------------------------------------------------------------------------------ reading
 
@@ -321,9 +361,8 @@ class ArmRT:
             R[j] = c['r'] * abs(np.linalg.det(Mb[:3, :3])) ** (1.0 / 3.0)
         fps = scene.render.fps / scene.render.fps_base
         g = self.gravity_vector / max(scene.unit_settings.scale_length, 1e-9)
-        rs_c, rs_r = self.rest_spheres(pbs, mw)
         return sim.Frame(ext, banim, qa, A, B, R, scale=scale, gravity=g, fps=fps, time_scale=self.time_scale,
-                         rs_c=rs_c, rs_r=rs_r)
+                         **self.rest_spheres(pbs, mw))
 
     @staticmethod
     def collider_object(ob_eval, c):
