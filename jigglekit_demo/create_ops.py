@@ -16,7 +16,7 @@ import time
 import bpy
 import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
-from mathutils import Quaternion, Vector, kdtree
+from mathutils import Matrix, Quaternion, Vector, kdtree
 
 from . import bake, ids, model, presets, props, regions, weights
 from .const import DEMO_BONE_LIMIT, EDITION, RESULT
@@ -24,9 +24,9 @@ from .const import DEMO_BONE_LIMIT, EDITION, RESULT
 COLLECTION = "JiggleKit"
 MIRROR_TOL = 3e-3            # x D (mesh bbox diagonal)
 MIRROR_MIN_MATCH = 0.70
-MIRROR_LOOSE_EDGES = 1.5     # second try on a mesh that is not exactly symmetric: nearest vertex within this many
-                             # edge lengths (95th percentile in the selection) of the mirrored position
-MIRROR_LOOSE_R = 0.35        # ... and never further than this share of the region radius
+STRAY_PART = 0.10            # a selected part smaller than this share of the largest one is a stray speck
+MIRROR_LOOSE_MEDIAN = 0.15   # ... and half of the matches no further than this share
+MIRROR_LOOSE_R = 0.35        # second try on a mesh that is not exactly symmetric: this share of the region radius
 BAND_MIN_EDGES = 5.0         # weight ramp starts at least this many edges wide (95th percentile length in the region)
 MAX_EDGE_STEP = 0.30         # largest mask step across one edge after widening (check limit 0.35)
 ATT_TWIST_DEG = 20.0         # sideways root swing the chain attachment ramp is sized for (spec 5.7 tear criterion)
@@ -116,6 +116,90 @@ def find_armature(ob, name):
     return None, False
 
 
+RIG_NAME = "JiggleKit Rig"
+
+
+def add_simple_rig(context, ob):
+    """A model without a skeleton: one root bone in the middle of its base, all of the mesh on it, the mesh parented
+    to the rig (moving the rig moves the model, which is what makes it jiggle). The rig is turned with the object
+    about the vertical axis, so its X mirror plane stays the model's. A parent the mesh had (an import empty) moves
+    on to the rig. Returns what remove_simple_rig needs."""
+    ob.update_from_editmode()
+    side = ob.matrix_world.to_3x3() @ Vector((1.0, 0.0, 0.0))
+    yaw = Matrix.Rotation(math.atan2(side.y, side.x) if math.hypot(side.x, side.y) > 1e-6 else 0.0, 4, 'Z')
+    # the box of the vertices in the turned frame (not of the eight corners: a turned box is wider than the mesh)
+    co = np.empty(len(ob.data.vertices) * 3, dtype=np.float32)
+    ob.data.vertices.foreach_get("co", co)
+    P = regions.transform(co.reshape(-1, 3).astype(np.float64), _np(yaw.inverted() @ ob.matrix_world))
+    if not len(P):
+        raise CreateError("Select at least 4 vertices.")
+    lo, hi = P.min(axis=0), P.max(axis=0)
+    if ob.data.users > 1 or ob.data.library is not None:
+        raise CreateError("The mesh data is linked or shared with another object. Make it single user first.")
+    # the model's own mirror plane: its origin, when that lies well inside the box (a raised arm or a prop shifts the
+    # middle of the box, not the origin)
+    mid = float(lo[0] + hi[0]) * 0.5
+    origin = float((yaw.inverted() @ ob.matrix_world.translation).x)
+    if abs(origin - mid) < 0.25 * float(hi[0] - lo[0]):
+        mid = origin
+    data = bpy.data.armatures.new(RIG_NAME)
+    arm = bpy.data.objects.new(RIG_NAME, data)
+    ob.users_collection[0].objects.link(arm)       # the mesh's own collection is visible; the active one may not be
+    arm.matrix_world = yaw @ Matrix.Translation((mid, float(lo[1] + hi[1]) * 0.5,
+                                                 float(lo[2])))
+    context.view_layer.update()
+    before = dict(parent=ob.parent, type=ob.parent_type, bone=ob.parent_bone, inverse=ob.matrix_parent_inverse.copy(),
+                  basis=ob.matrix_basis.copy(), world=ob.matrix_world.copy())
+    bpy.ops.object.mode_set(mode='OBJECT')
+    context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode='EDIT')
+    group = ob.vertex_groups.new(name="root")      # a group "root" may exist already: the bone takes the new name
+    bone = data.edit_bones.new(group.name)
+    bone.head, bone.tail = (0.0, 0.0, 0.0), (0.0, 0.0, max(float(hi[2] - lo[2]) * 0.5, 1e-3))
+    bpy.ops.object.mode_set(mode='OBJECT')
+    group.add(range(len(ob.data.vertices)), 1.0, 'REPLACE')
+    if before['parent'] is not None:
+        world = arm.matrix_world.copy()
+        arm.parent = before['parent']
+        arm.parent_type = before['type'] if before['type'] == 'BONE' else 'OBJECT'
+        arm.parent_bone = before['bone']
+        context.view_layer.update()
+        arm.matrix_world = world
+        context.view_layer.update()
+    ob.parent = arm
+    ob.parent_type = 'OBJECT'
+    ob.matrix_parent_inverse = arm.matrix_world.inverted()
+    ob.matrix_world = before['world']
+    mod = ob.modifiers.new("JiggleKit Armature", 'ARMATURE')
+    mod.object = arm
+    # deform the cage, not the subdivided surface
+    first = next((i for i, m in enumerate(ob.modifiers) if m.type in ('SUBSURF', 'MULTIRES')), None)
+    if first is not None and ob.modifiers[first].type == 'SUBSURF':
+        ob.modifiers.move(len(ob.modifiers) - 1, first)
+    context.view_layer.objects.active = ob
+    bpy.ops.object.mode_set(mode='EDIT')
+    return dict(arm=arm.name, group=group.name, before=before)
+
+
+def remove_simple_rig(context, ob, made):
+    if context.object is not None and context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    context.view_layer.objects.active = ob
+    ob.modifiers.remove(ob.modifiers["JiggleKit Armature"])
+    ob.vertex_groups.remove(ob.vertex_groups[made['group']])
+    before = made['before']
+    ob.parent = before['parent']
+    ob.parent_type = before['type']
+    ob.parent_bone = before['bone']
+    ob.matrix_parent_inverse = before['inverse']
+    ob.matrix_basis = before['basis']
+    arm = bpy.data.objects[made['arm']]
+    data = arm.data
+    bpy.data.objects.remove(arm)
+    bpy.data.armatures.remove(data)
+    bpy.ops.object.mode_set(mode='EDIT')
+
+
 # ------------------------------------------------------------------------------------------- stages 1-3: plan
 
 def read_mesh(ob):
@@ -161,9 +245,8 @@ def mirror_selection(A, edges, sel, D, R):
     """Mirrored selection mask (x -> -x) or None, and exact (bool).
 
     First the exact match (MIRROR_TOL x D). A garment or a sculpt is often a few millimetres off symmetric: then
-    the nearest vertex within MIRROR_LOOSE_EDGES edge lengths of the mirrored position counts, vertices enclosed
-    by matched ones are added (two selected vertices may land on the same mirrored one and skip its neighbour),
-    and vertices of the selection itself are left out. The bone is mirrored through the armature's X plane either
+    the nearest vertex within MIRROR_LOOSE_R of the region radius from the mirrored position counts. The mask is then
+    looked up from the other side, and vertices of the selection itself are left out. The bone is mirrored through the armature's X plane either
     way; the weights are computed per side from the side's own vertices."""
     nv = len(A)
     sel_idx = np.flatnonzero(sel)
@@ -173,24 +256,27 @@ def mirror_selection(A, edges, sel, D, R):
         msel = np.zeros(nv, dtype=bool)
         msel[pairs[ok]] = True
         return msel, True
-    es = edges[sel[edges[:, 0]] & sel[edges[:, 1]]]
-    if not len(es):
-        return None, False
-    e95 = float(np.percentile(np.linalg.norm(A[es[:, 1]] - A[es[:, 0]], axis=1), 95))
-    tol = max(MIRROR_TOL * D, min(MIRROR_LOOSE_EDGES * e95, MIRROR_LOOSE_R * R))
+    # sized by the region alone: how far a mesh is off symmetric has nothing to do with how dense it is
+    tol = max(MIRROR_TOL * D, MIRROR_LOOSE_R * R)
     pairs = mirror_pairs(A, sel_idx, tol)
     ok = pairs >= 0
-    if ok.mean() < MIRROR_MIN_MATCH:
+    off = np.linalg.norm(A[pairs[ok]] - A[sel_idx[ok]] * np.array([-1.0, 1.0, 1.0]), axis=1)
+    # enough of the area has a counterpart, and a close one: some vertex within the wide radius is almost anywhere
+    if ok.mean() < MIRROR_MIN_MATCH or np.median(off) > MIRROR_LOOSE_MEDIAN * R:
         return None, False
+    # Looked up from the other side (every vertex there asks whether its mirror image is selected), so the mask has
+    # no holes: pushing the selection across left a ragged mask, and the ramp widened to hide its steps until the
+    # weights reached far outside the area (cheerleader: 9 cm down the rib cage)
+    cx = float(A[sel_idx, 0].mean())
+    other = np.flatnonzero(~sel & (A[:, 0] * cx < 0.0))
+    back = mirror_pairs(A, other, tol)
     msel = np.zeros(nv, dtype=bool)
-    msel[pairs[ok]] = True
-    deg = np.bincount(edges.ravel(), minlength=nv)
-    inn = np.bincount(np.concatenate((edges[msel[edges[:, 1]], 0], edges[msel[edges[:, 0]], 1])), minlength=nv)
-    msel |= (deg > 0) & (inn == deg)                 # enclosed by matched vertices
-    msel &= ~sel
+    msel[other[(back >= 0) & sel[back]]] = True
     if int(msel.sum()) < 4:
         return None, False
-    return msel, False
+    labels = weights.part_labels(nv, edges, msel)
+    ids, sizes = np.unique(labels[labels >= 0], return_counts=True)
+    return labels == ids[np.argmax(sizes)], False
 
 
 def base_mesh_warnings(ob):
@@ -251,7 +337,16 @@ def plan_create(ob, s):
         for i, (a, n) in enumerate(zip(ls.tolist(), lt.tolist())):
             lp[a:a + n] = i
     on_face = lp >= 0
-    n_parts = weights.count_parts(nv, edges, sel, weights.face_pairs(lv[on_face], lp[on_face], sel))
+    labels = weights.part_labels(nv, edges, sel, weights.face_pairs(lv[on_face], lp[on_face], sel))
+    ids, sizes = np.unique(labels[labels >= 0], return_counts=True)
+    stray = sizes < STRAY_PART * sizes.max()
+    if presets.get(s.region)['kind'] != 'COMPACT':
+        stray[:] = False                  # a chain region is picked part by part: a second part is a mistake
+    if stray.any() and (~stray).sum() == 1:
+        # a rough circle or lasso catches a few specks beside the area: leave them out instead of refusing
+        sel = labels == ids[~stray][0]
+        warn.append("Left out %d small separate bit(s) of the selection." % int(stray.sum()))
+    n_parts = int((~stray).sum()) if stray.any() else len(ids)
     if n_parts > 1:
         # never one chain (or one bone) across separate patches: the bones would run through the body between
         # them (GUI session 2026-11-23: a tail chain that started at the chest)
@@ -330,6 +425,8 @@ def plan_create(ob, s):
             warn.append("The normals of the selected area point inwards; the bone was pointed outwards, away from "
                         "the skeleton.")
         J = np.array([geo['head'], geo['tail']])
+        if s.spread > 0.0 and use_mirror and abs(geo['c'][0]) >= 0.05 * geo['R']:
+            J = spread_bone(J, geo['c'], geo['R'], s.spread)
         if np.linalg.norm(J[1] - J[0]) < 1e-4 * D:
             raise CreateError("The region is too small or too thin.")
         parent, how = parent_for(sel_idx, geo['head'])
@@ -436,7 +533,8 @@ def plan_create(ob, s):
 
     # stage 3: masks and shares per side
     for sd in sides:
-        side_weights(G, edges, A, sd, kind, nb, s.core, s.falloff, s.weight_max, warn)
+        side_weights(G, edges, A, sd, kind, nb, s.core, s.falloff, s.weight_max, warn,
+                     smooth=SHIFT_SMOOTH_PASSES if presets.SHIFT.get(s.region, 0.0) > 0.0 else 0)
         sd['suffix'] = regions.side_suffix(sd['x']) if len(sides) == 2 else ""
     t2 = time.perf_counter()
 
@@ -451,7 +549,49 @@ def plan_create(ob, s):
                 timings=dict(read_geo=t1 - t0, weights=t2 - t1))
 
 
-def side_weights(G, edges, A, sd, kind, nb, core, falloff, weight_max, warn):
+SHIFT_SMOOTH_PASSES = 10     # a part that moves with Shift needs a softer weight edge than one that only turns
+
+
+def smooth_mask(m, edges, passes, weight_max):
+    """Average every vertex with its neighbours (half and half) a few times. Only where the mask is already
+    there or next to it; the peak never grows above weight_max."""
+    a, b = edges[:, 0], edges[:, 1]
+    deg = np.bincount(np.concatenate((a, b)), minlength=len(m)).astype(np.float64)
+    for _ in range(passes):
+        s = np.bincount(a, weights=m[b], minlength=len(m)) + np.bincount(b, weights=m[a], minlength=len(m))
+        m = np.where(deg > 0, 0.5 * m + 0.5 * s / np.maximum(deg, 1.0), m)
+    m[m < 1e-3] = 0.0
+    return np.minimum(m, weight_max)
+
+
+SPREAD_YAW = 30.0       # degrees: Spread never turns a chest bone further than this from straight ahead
+
+
+def spread_bone(J, c, R, spread):
+    """Turn the bone about the vertical axis through its centre, away from the model's middle (X = 0): the angle is
+    40 x spread x (region radius / distance from the middle) degrees, at most 40. Scale-free: it does not depend on
+    how much of the body the model has."""
+    ang = math.radians(min(40.0, 40.0 * spread * R / max(abs(float(c[0])), 1e-9)))
+    s = 1.0 if c[0] > 0.0 else -1.0
+    d = J[1] - J[0]
+    # never past SPREAD_YAW from straight ahead: a bone that looks to the side swings the part down into a point
+    own = math.degrees(math.atan2(s * d[0], abs(d[1])))
+    ang = math.radians(max(0.0, min(math.degrees(ang), SPREAD_YAW - own)))
+    best = None
+    for a in (ang, -ang):
+        ca, sa = math.cos(a), math.sin(a)
+        x = ca * d[0] - sa * d[1]
+        if best is None or s * x > best[0]:
+            best = (s * x, a)
+    ca, sa = math.cos(best[1]), math.sin(best[1])
+
+    def rot(p):
+        v = p - c
+        return c + np.array([ca * v[0] - sa * v[1], sa * v[0] + ca * v[1], v[2]])
+    return np.array([rot(J[0]), rot(J[1])])
+
+
+def side_weights(G, edges, A, sd, kind, nb, core, falloff, weight_max, warn, smooth=0):
     """Stage 3 for one side: mask M (new weight share per vertex) and per-bone shares. sd needs sel, R, J.
 
     Edge smoothness is guaranteed by measurement, not by a fixed width: the weight ramp starts at least
@@ -478,6 +618,8 @@ def side_weights(G, edges, A, sd, kind, nb, core, falloff, weight_max, warn):
             break
         k = 1.05 * step / MAX_EDGE_STEP
         f_in, f_out = f_in * k, f_out * k
+    if smooth and kind != 'CHAIN':
+        m = smooth_mask(m, edges, smooth, weight_max)
     sd['band'] = (f_in, f_out)
     if kind == 'CHAIN':
         u, dist = weights.chain_param(A, sd['J'], with_dist=True)
@@ -576,6 +718,37 @@ def write_bones(context, plan):
             jb.bone_id = new_id()
             jb.index = k
             jb.rest_q = (1.0, 0.0, 0.0, 0.0)
+            jb.rest_loc = tuple(pb.location)
+            jb.has_rest_loc = True
+    if len(plan['sides']) == 2:       # the two sides keep Weight and Shift alike
+        by_id = {c.id: c for c in arm.jigglekit.chains}
+        a, b = (by_id.get(sd['chain_id']) for sd in plan['sides'])
+        if a is not None and b is not None:
+            a.twin, b.twin = b.id, a.id
+
+
+def make_size(plan):
+    """A region with a Size slider gets one shape key that grows it (both sides together)."""
+    from . import size
+    if plan['preset'] not in presets.SIZE or not plan.get('skinned'):
+        return
+    ob, arm = plan['ob'], plan['arm']
+    try:
+        sel = np.zeros(len(ob.data.vertices), dtype=bool)
+        for sd in plan['sides']:
+            sel |= np.asarray(sd['sel'], dtype=bool)
+        name = size.KEY_PREFIX + plan['base']
+        key = size.build_key(ob, arm, sel, name, up=plan['up_z'])
+    except Exception as e:  # noqa: BLE001  the bones are fine without Size
+        plan['warn'].append("Size slider not made: %s" % e)
+        return
+    if key is None:
+        return
+    plan['size_key'] = key
+    ids_ = {sd['chain_id'] for sd in plan['sides']}
+    for c in arm.jigglekit.chains:
+        if c.id in ids_:
+            c.size_key, c.size_obj = key, ob
 
 
 def add_chain(arm, cid, name, preset, mean_len):
@@ -762,9 +935,18 @@ def measure_contact(arm, names, J, reach, body):
 def remove_chains(arm, chain_ids):
     from . import runtime
     jk = arm.jigglekit
+    gone = {(jk.chains[i].size_obj, jk.chains[i].size_key) for i in range(len(jk.chains))
+            if jk.chains[i].id in chain_ids and jk.chains[i].size_key and jk.chains[i].size_obj is not None}
     for i in reversed(range(len(jk.chains))):
         if jk.chains[i].id in chain_ids:
             jk.chains.remove(i)
+    from . import size
+    for mesh, key in gone:      # the Size key goes with its last chain
+        if not any(c.size_key == key and c.size_obj == mesh for c in jk.chains):
+            size.remove_key(mesh, key)
+    for c in jk.chains:
+        if c.twin in chain_ids:
+            c.twin = ""
     jk.chain_index = min(jk.chain_index, max(0, len(jk.chains) - 1))
     runtime.invalidate()
 
@@ -869,6 +1051,9 @@ def rollback(context, plan):
                 for r, v in enumerate(T):
                     if W0[r, j] > 0.0:
                         vg.add([int(v)], float(W0[r, j]), 'REPLACE')
+        if plan.get('size_key'):
+            from . import size
+            size.remove_key(ob, plan['size_key'])
         for nm in plan.get('created_groups', []):
             vg = ob.vertex_groups.get(nm)
             if vg is not None:
@@ -906,6 +1091,7 @@ def execute_plan(context, plan):
     if plan['ob'].mode == 'OBJECT':
         cache = {}
         plan['radii'] = [measure_radii(plan['arm'], sd['chain_id'], cache) for sd in plan['sides']]
+    make_size(plan)
     rt = model.rebuild(plan['arm'])
     plan['timings'].update(bones=t1 - t0, write_weights=t2 - t1)
     return rt
@@ -931,11 +1117,16 @@ class Settings:
             self.segments = op.segments
         else:
             self.segments = ui.segments if follow_ui else 0
-        for k in ('weight_mode', 'falloff', 'core', 'weight_max', 'max_influences', 'parent_mode', 'limit_ratio'):
+        for k in ('weight_mode', 'falloff', 'core', 'spread', 'weight_max', 'max_influences', 'parent_mode', 'limit_ratio'):
             setattr(self, k, getattr(op, k) if given(k) else getattr(ui, k))
+        # The region's own weight band, unless the caller sets it or the panel shows this region and holds a value
+        # that was written (files saved before 1.0.4 have none: the new Chest default must not reach their Hair).
+        for k, v in zip(('falloff', 'core', 'spread'), presets.band(self.region) + (presets.spread(self.region),)):
+            if not given(k) and not (follow_ui and ui.is_property_set(k)):
+                setattr(self, k, v)
 
 
-SETTINGS = ('region', 'armature', 'name', 'mirror', 'segments', 'weight_mode', 'falloff', 'core', 'weight_max',
+SETTINGS = ('region', 'armature', 'name', 'mirror', 'segments', 'weight_mode', 'falloff', 'core', 'spread', 'weight_max',
             'max_influences', 'parent_mode', 'limit_ratio')
 
 
@@ -964,11 +1155,13 @@ class JIGGLEKIT_OT_create_from_selection(bpy.types.Operator):
                               items=[('CARVE', "Carve", "Take weight from existing groups and give it to the new "
                                                         "bones; totals stay the same"),
                                      ('NONE', "None", "Create bones only")])
-    falloff: FloatProperty(options={'SKIP_SAVE'}, name="Falloff", default=0.6, min=0.0, max=2.0,
+    falloff: FloatProperty(options={'SKIP_SAVE'}, name="Falloff", default=0.15, min=0.0, max=2.0,
                            description="How far weights spread outside the selection, as a fraction of the "
                                        "region radius")
-    core: FloatProperty(options={'SKIP_SAVE'}, name="Core", default=0.4, min=0.05, max=1.0,
+    core: FloatProperty(options={'SKIP_SAVE'}, name="Core", default=0.85, min=0.05, max=1.0,
                         description="Inner ramp, as a fraction of the region radius")
+    spread: FloatProperty(options={'SKIP_SAVE'}, name="Spread", default=0.0, min=0.0, max=2.0,
+                          description="Turns the two bones of a mirrored pair apart, away from the middle. 0 = straight")
     weight_max: FloatProperty(options={'SKIP_SAVE'}, name="Max Weight", default=1.0, min=0.1, max=1.0,
                               description="Highest weight the new bones can get")
     max_influences: IntProperty(options={'SKIP_SAVE'}, name="Max Influences", default=0, min=0, max=8,
@@ -991,19 +1184,38 @@ class JIGGLEKIT_OT_create_from_selection(bpy.types.Operator):
     def execute(self, context):
         res = dict(ok=False, op="create_from_selection", error="", messages=[], counts={}, timings={})
         ob = context.active_object
+        made = None
         try:
-            plan = plan_create(ob, Settings(self, context.scene.jigglekit_ui))
+            settings = Settings(self, context.scene.jigglekit_ui)
+            if not settings.armature and not any(m.type == 'ARMATURE' for m in ob.modifiers) \
+                    and (ob.parent is None or ob.parent.type != 'ARMATURE'):
+                made = add_simple_rig(context, ob)
+            plan = plan_create(ob, settings)
+            if made and (ob.constraints or (ob.animation_data is not None and ob.animation_data.action)):
+                plan['warn'].append("The mesh itself is animated or constrained: move that animation to '%s', or "
+                                    "there is no jiggle." % made['arm'])
+            if made:
+                plan['warn'].append("The model had no skeleton: added '%s'. Move or animate it to see the jiggle."
+                                    % made['arm'])
         except CreateError as e:
+            if made:
+                remove_simple_rig(context, ob, made)
             res['error'] = str(e)
             write_result(context.scene, res)
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
+        except Exception:
+            if made:
+                remove_simple_rig(context, ob, made)
+            raise
         try:
             execute_plan(context, plan)
         except Exception as e:  # noqa: BLE001  nothing half-created stays (spec 5.7 stage 6)
             import traceback
             traceback.print_exc()
             rollback(context, plan)
+            if made:
+                remove_simple_rig(context, ob, made)
             res['error'] = "Create failed: %r" % e
             write_result(context.scene, res)
             self.report({'ERROR'}, res['error'])
@@ -1087,7 +1299,10 @@ def plan_paint(ob, ui):
     sd = dict(sel=sel, J=J, R=regions.bbox_half_diag(A[sel]), parent=parent, how='CHAIN', x=0.0, names=names,
               suffix="")
     G = weights.graph(nv, edges, A)
-    side_weights(G, edges, A, sd, kind, nb, ui.core, ui.falloff, ui.weight_max, warn)
+    # the band of the chain's own region (its preset); a hand-tuned chain (Custom) takes the panel's values
+    falloff, core = presets.band(ch.preset) if ch.preset in presets.NAMES else (ui.falloff, ui.core)
+    side_weights(G, edges, A, sd, kind, nb, core, falloff, ui.weight_max, warn,
+                 smooth=SHIFT_SMOOTH_PASSES if kind == 'COMPACT' and ch.shift > 0.0 else 0)
     return dict(ob=ob, arm=arm, skinned=True, kind=kind, nb=nb, sides=[sd], warn=warn, chain=ch.name,
                 vg_names=[vg.name for vg in ob.vertex_groups], vg_locked=[vg.lock_weight for vg in ob.vertex_groups],
                 deform_bones={b.name for b in db if b.use_deform}, weight_mode='CARVE',
@@ -1305,6 +1520,8 @@ def add_chains(arm, preset, sel_names, convert=False, full_scale=False, scale=No
             jb.index = k
             jb.bone_id = new_id()
             jb.rest_q = tuple(pb.rotation_quaternion)
+            jb.rest_loc = tuple(pb.location)
+            jb.has_rest_loc = True
             if coll is not None:
                 coll.assign(pb)
         if not shown:
@@ -1390,7 +1607,94 @@ class JIGGLEKIT_OT_add_chains_from_bones(bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (JIGGLEKIT_OT_create_from_selection, JIGGLEKIT_OT_paint_weights, JIGGLEKIT_OT_add_chains_from_bones)
+def size_region(arm, chains):
+    """The mesh the bones of these chains deform most, and a bool per vertex of the part they move: weight of the
+    chain bones at least SIZE_REGION. (None, None) when no mesh of this armature has such vertices."""
+    from .size import SIZE_REGION as SIZE_REGION_W
+    ids_ = {c.id for c in chains}
+    bones = {pb.name for pb in arm.pose.bones if pb.jigglekit.chain_id in ids_}
+    best, best_sel, best_n = None, None, 0
+    for ob in bpy.data.objects:
+        if ob.type != 'MESH' or not any(m.type == 'ARMATURE' and m.object == arm for m in ob.modifiers):
+            continue
+        groups = {g.index for g in ob.vertex_groups if g.name in bones}
+        if not groups:
+            continue
+        sel = np.fromiter((sum(g.weight for g in v.groups if g.group in groups) >= SIZE_REGION_W
+                           for v in ob.data.vertices), dtype=bool, count=len(ob.data.vertices))
+        n = int(sel.sum())
+        if n > best_n:
+            best, best_sel, best_n = ob, sel, n
+    return best, best_sel
+
+
+def other_side(arm, ch):
+    """The chain of the other side: the twin, else the chain on the bone with the mirrored name."""
+    for c in arm.jigglekit.chains:
+        if ch.twin and c.id == ch.twin:
+            return c
+    names = {bpy.utils.flip_name(pb.name) for pb in arm.pose.bones
+             if pb.jigglekit.chain_id == ch.id and bpy.utils.flip_name(pb.name) != pb.name}
+    for pb in arm.pose.bones:
+        if pb.name in names and pb.jigglekit.chain_id not in ('', ch.id):
+            _i, c = ids.find_chain(arm, pb.jigglekit.chain_id)
+            if c is not None:
+                return c
+    return None
+
+
+class JIGGLEKIT_OT_add_size(bpy.types.Operator):
+    """Give this chain a Size slider: a shape key that grows the part its bones deform (and the other side)"""
+    bl_idname = "jigglekit.add_size"
+    bl_label = "Add Size Slider"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        if ob is None or ob.type != 'ARMATURE' or not len(ob.jigglekit.chains):
+            return False
+        if context.mode == 'EDIT_MESH':
+            cls.poll_message_set("Leave Edit Mode first")
+            return False
+        return True
+
+    def execute(self, context):
+        from . import size
+        arm = context.active_object
+        jk = arm.jigglekit
+        ch = jk.chains[min(jk.chain_index, len(jk.chains) - 1)]
+        if props.size_ready(ch):
+            return {'CANCELLED'}
+        twin = other_side(arm, ch)
+        chains = [ch] if twin is None else [ch, twin]
+        if twin is not None and props.size_ready(twin):
+            key, ob = twin.size_key, twin.size_obj          # the other side already has one: share it
+            chains = [ch]
+        else:
+            ob, sel = size_region(arm, chains)
+            if ob is None:
+                self.report({'ERROR'}, "No mesh is weighted to the bones of this chain. Add an Armature modifier "
+                                       "and weights, or use Create Jiggle from Selection")
+                return {'CANCELLED'}
+            if ob.data.library is not None or ob.library is not None:
+                self.report({'ERROR'}, "%s is linked from another file: add the slider in that file" % ob.name)
+                return {'CANCELLED'}
+            up = tuple(arm.matrix_world.to_3x3().inverted() @ Vector((0.0, 0.0, 1.0)))
+            key = size.build_key(ob, arm, sel, size.KEY_PREFIX + ch.name, up=up)
+            if key is None:
+                self.report({'ERROR'}, "This part cannot grow: nothing would move")
+                return {'CANCELLED'}
+        with props.applying():
+            for c in chains:
+                c.size_key, c.size_obj, c.size = key, ob, 0.0 if len(chains) > 1 else (twin.size if twin else 0.0)
+        ob.data.shape_keys.key_blocks[key].value = ch.size
+        self.report({'INFO'}, "JiggleKit: Size slider added")
+        return {'FINISHED'}
+
+
+CLASSES = (JIGGLEKIT_OT_create_from_selection, JIGGLEKIT_OT_paint_weights, JIGGLEKIT_OT_add_chains_from_bones,
+           JIGGLEKIT_OT_add_size)
 
 
 def register():

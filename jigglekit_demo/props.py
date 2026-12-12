@@ -17,6 +17,7 @@ from .const import RESULT
 OV = {'LIBRARY_OVERRIDABLE'}
 OV_LIST = {'LIBRARY_OVERRIDABLE', 'USE_INSERTION'}
 SCHEMA = 1
+_SYNCING = [0]           # > 0 while one side copies Weight/Shift to the other
 _APPLYING = [0]          # > 0 while a preset writes chain values (no CUSTOM switch)
 
 
@@ -34,14 +35,140 @@ def bump(self, _context=None):
         runtime.invalidate()
 
 
+def bump_live(self, context=None):
+    """Live switched: off puts the bones back to rest at once, not only at the next frame change."""
+    bump(self, context)
+    ob = owner(self)
+    if ob is not None and ob.pose is not None:
+        from . import runtime
+        runtime.ensure(ob)
+
+
 def bump_custom(self, context=None):
     if not _APPLYING[0] and self.preset != 'CUSTOM':
+        if not self.weight_base and self.preset in presets.NAMES:
+            self.weight_base = self.preset      # chains saved before Weight existed keep their Weight base
         _APPLYING[0] += 1
         try:
             self.preset = 'CUSTOM'
         finally:
             _APPLYING[0] -= 1
     bump(self, context)
+
+
+def twin_of(self):
+    """The chain on the other side (made together by Create with Mirror X) while 'Same on other side' is on."""
+    ob = owner(self)
+    if ob is None or not self.twin or not self.twin_sync:
+        return None
+    for c in ob.jigglekit.chains:
+        if c.id == self.twin:
+            return c if c.twin == self.id and c.twin_sync else None
+    return None
+
+
+def twin_of_any(self):
+    """True while the other side of a mirrored pair still exists (the checkbox is shown even when it is off)."""
+    ob = owner(self)
+    return ob is not None and bool(self.twin) and any(c.id == self.twin and c.twin == self.id
+                                                       for c in ob.jigglekit.chains)
+
+
+def sync_twin(self):
+    """Weight and Shift of one side go to the other: the two sides of a body move alike."""
+    t = twin_of(self)
+    if t is None or _SYNCING[0] or _APPLYING[0]:
+        return
+    _SYNCING[0] += 1
+    try:
+        if abs(t.weight - self.weight) > 1e-6:
+            t.weight = self.weight
+        if abs(t.size - self.size) > 1e-6:
+            t.size = self.size
+        t.shift_last = self.shift_last
+        if abs(t.shift - self.shift) > 1e-6:
+            t.shift = self.shift
+    finally:
+        _SYNCING[0] -= 1
+
+
+def twin_sync_update(self, _context=None):
+    """The checkbox applies to both sides, and switching it on copies this side to the other."""
+    ob = owner(self)
+    if ob is None or not self.twin or _SYNCING[0]:
+        return
+    _SYNCING[0] += 1
+    try:
+        for c in ob.jigglekit.chains:
+            if c.id == self.twin and c.twin_sync != self.twin_sync:
+                c.twin_sync = self.twin_sync
+    finally:
+        _SYNCING[0] -= 1
+    if self.twin_sync:
+        sync_twin(self)
+
+
+def shift_update(self, context=None):
+    bump(self, context)                        # Shift is a mode, not a spring value: the preset label stays
+    sync_twin(self)
+
+
+def shift_on_get(self):
+    return self.shift > 0.0
+
+
+def shift_on_set(self, value):
+    """The Shift checkbox: off keeps the amount for next time, on brings it back (1.0 the first time)."""
+    if value and self.shift <= 0.0:
+        self.shift = self.shift_last if self.shift_last > 0.0 else 1.0
+    elif not value and self.shift > 0.0:
+        self.shift_last = self.shift
+        self.shift = 0.0
+
+
+def apply_weight(self):
+    """Spring values of the chain from its preset, Weight and Size (a bigger part is heavier)."""
+    base = self.weight_base or self.preset
+    if _APPLYING[0] or base not in presets.NAMES:
+        return
+    with applying():
+        for k, v in presets.weighted(base, min(1.0, self.weight + presets.SIZE_WEIGHT * self.size)).items():
+            setattr(self, k, v)
+
+
+def size_ready(self):
+    """The chain has a Size slider whose shape key still exists."""
+    from . import size
+    return bool(self.size_key) and size.has_key(self.size_obj, self.size_key)
+
+
+def size_update(self, context=None):
+    ob = owner(self)
+    if ob is None:
+        return
+    from . import size
+    if self.size_key and not size.set_value(self.size_obj, self.size_key, self.size):
+        pass                                   # the key was deleted by hand: only the springs follow
+    if self.preset != 'CUSTOM':                # hand-made spring values are left alone
+        apply_weight(self)
+    bump(self, context)
+    if not _SYNCING[0]:                        # chains on one key always agree (the key has one value)
+        _SYNCING[0] += 1
+        try:
+            for c in ob.jigglekit.chains:
+                if c is not self and c.size_key and c.size_key == self.size_key and c.size_obj == self.size_obj \
+                        and abs(c.size - self.size) > 1e-6:
+                    c.size = self.size
+        finally:
+            _SYNCING[0] -= 1
+    sync_twin(self)
+
+
+def weight_update(self, context=None):
+    """Weight moved: stiffness, damping and gravity follow from the chain's preset, which stays selected."""
+    apply_weight(self)
+    bump(self, context)
+    sync_twin(self)
 
 
 def cache_max_update(self, _context=None):
@@ -84,6 +211,10 @@ class JigglekitBone(bpy.types.PropertyGroup):
     bone_id: StringProperty(name="Bone ID", description="Stable bone ID", options={'HIDDEN'}, override=OV)
     index: IntProperty(name="Index", description="Position in the chain, 0 = root", default=0, min=0,
                        options={'HIDDEN'}, override=OV)
+    rest_loc: FloatVectorProperty(name="Rest Location", size=3, default=(0.0, 0.0, 0.0), subtype='TRANSLATION',
+                                  description="Authored location of the bone when its location is not animated "
+                                              "(written back when Shift is on)", options={'HIDDEN'}, override=OV)
+    has_rest_loc: BoolProperty(name="Has Rest Location", default=False, options={'HIDDEN'}, override=OV)
     rest_q: FloatVectorProperty(name="Rest Rotation", size=4, default=(1.0, 0.0, 0.0, 0.0),
                                 description="Authored rotation of the bone when its rotation is not animated",
                                 options={'HIDDEN'}, override=OV)
@@ -111,6 +242,12 @@ class JigglekitChain(bpy.types.PropertyGroup):
                           override=OV)
     preset: EnumProperty(name="Preset", description="Last preset applied. Changing a value below sets it to Custom",
                          items=PRESET_ITEMS, default='GENERIC', override=OV)
+    weight_base: StringProperty(name="Weight Base", default="", override=OV,
+                                description="Preset that Weight starts from: the last one applied")
+    weight: FloatProperty(name="Weight", default=0.0, min=0.0, max=1.0, update=weight_update, override=OV,
+                          subtype='FACTOR', options=set(),
+                          description="How heavy the part feels: it lags behind the body and swings further. Sets "
+                                      "the spring, the swing room and the return from the preset. 0 = the preset as it is")
     stiffness: FloatProperty(name="Stiffness", default=0.30, min=0.0, max=1.0, update=bump_custom, override=OV,
                              description="How strongly the bone is pulled back to the animated pose. 0 = free "
                                          "swing, 1 = very stiff and fast")
@@ -131,9 +268,32 @@ class JigglekitChain(bpy.types.PropertyGroup):
                                description="How much faster the last bone loses its motion than the first bone, "
                                            "linear in between. Above 1 keeps the end of a soft chain from "
                                            "whipping and folding")
+    return_damping: FloatProperty(name="Soft Return", default=0.0, min=0.0, max=0.95, update=bump_custom, override=OV,
+                                  description="Slows the way back to the rest pose: the part drops fast and comes "
+                                              "back gently, without bouncing like a spring. 0 = off")
     buckle: FloatProperty(name="Buckle", default=0.0, min=0.0, max=1.0, update=bump_custom, override=OV,
                           description="How much a bone that points up bends under a load along its length: its "
                                       "own weight, a hop, a landing. 0 = a rigid pendulum, which ignores them")
+    shift_last: FloatProperty(name="Shift Last", default=0.0, min=0.0, max=1.0, options={'HIDDEN'}, override=OV)
+    shift_on: BoolProperty(name="Shift", get=shift_on_get, set=shift_on_set, options=set(), override=OV,
+                           description="The bone head moves with the mass, not only turns: the whole part drops "
+                                       "and rises with the body, lagging behind it. Single bones only (Chest, "
+                                       "Belly, Hips, Generic). Off = the bone only turns")
+    size: FloatProperty(name="Size", default=0.0, min=0.0, max=1.0, update=size_update, override=OV,
+                        subtype='FACTOR', options=set(),
+                        description="Grows the part (a shape key on the mesh: more volume, the tissue around it follows "
+                                    "smoothly) and makes it heavier. 0 = the mesh as it is")
+    size_key: StringProperty(name="Size Key", default="", options={'HIDDEN'}, override=OV)
+    size_obj: PointerProperty(name="Size Mesh", type=bpy.types.Object, options={'HIDDEN'}, override=OV)
+    twin: StringProperty(name="Other Side", default="", options={'HIDDEN'}, override=OV)
+    twin_sync: BoolProperty(name="Same on Other Side", default=True, override=OV, options=set(), update=twin_sync_update,
+                            description="Weight and Shift of this side are copied to the chain on the other side, "
+                                        "so both move alike")
+    shift: FloatProperty(name="Shift Amount", default=0.0, min=0.0, max=1.0, update=shift_update, override=OV,
+                         subtype='FACTOR',
+                         description="The bone head moves with the mass, not only turns: heavy parts lag behind the "
+                                     "body and swing further without folding the skin. Single bones only (Chest, "
+                                     "Belly, Hips, Generic). 0 = off, the bone only turns")
     radius: FloatProperty(name="Radius", subtype='DISTANCE', default=0.0, min=0.0, max=10.0, update=bump,
                           override=OV, description="Collision radius at each bone tail. 0 = a point")
     collide: BoolProperty(name="Collide", default=True, update=bump, override=OV,
@@ -224,7 +384,7 @@ class JigglekitArmature(bpy.types.PropertyGroup):
     colliders: CollectionProperty(type=JigglekitCollider, override=OV_LIST)
     schema: IntProperty(name="Schema", default=SCHEMA, options={'HIDDEN'})
     enabled: BoolProperty(name="Live", description="Run the live simulation for this armature", default=True,
-                          update=bump, override=OV)
+                          update=bump_live, override=OV)
     use_baked: BoolProperty(name="Use Bake", default=False, update=bump, override=OV,
                             description="A bake is active: live simulation is paused so the jiggle is not applied "
                                         "twice")
@@ -280,6 +440,8 @@ def _region_update(self, _context):
     p = presets.get(self.region)
     self.mirror_x = bool(p['mirror'])
     self.segments = int(p['bones'])
+    self.falloff, self.core = presets.band(self.region)
+    self.spread = presets.spread(self.region)
 
 
 def _armature_poll(_self, ob):
@@ -303,12 +465,15 @@ class JigglekitUISettings(bpy.types.PropertyGroup):
                               items=[('CARVE', "Carve", "Take weight from existing groups and give it to the new "
                                                         "bones; totals stay the same"),
                                      ('NONE', "None", "Create bones only")])
-    falloff: FloatProperty(name="Falloff", default=0.6, min=0.0, max=2.0,
+    falloff: FloatProperty(name="Falloff", default=0.15, min=0.0, max=2.0,
                            description="How far weights spread outside the selection, as a fraction of the region "
                                        "radius")
-    core: FloatProperty(name="Core", default=0.4, min=0.05, max=1.0,
+    core: FloatProperty(name="Core", default=0.85, min=0.05, max=1.0,
                         description="Inner ramp, as a fraction of the region radius, over which the weight rises "
                                     "from 0 to 1 inside the selection")
+    spread: FloatProperty(name="Spread", default=0.0, min=0.0, max=2.0,
+                          description="Turns the two bones of a mirrored pair apart, away from the middle, like the "
+                                      "axes of real breasts. The bigger the part, the wider. 0 = straight, 1 = usual")
     weight_max: FloatProperty(name="Max Weight", default=1.0, min=0.1, max=1.0,
                               description="Highest weight the new bones can get")
     max_influences: IntProperty(name="Max Influences", default=0, min=0, max=8,

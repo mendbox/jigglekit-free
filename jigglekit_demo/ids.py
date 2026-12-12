@@ -41,7 +41,8 @@ def copy_chain_settings(src, dst):
     with props.applying():
         for p in src.bl_rna.properties:
             k = p.identifier
-            if k in ('rna_type', 'id', 'name') or p.is_readonly:
+            if k in ('rna_type', 'id', 'name', 'twin', 'twin_sync', 'shift_on', 'shift_last', 'size', 'size_key',
+                     'size_obj') or p.is_readonly:
                 continue
             setattr(dst, k, getattr(src, k))
 
@@ -76,7 +77,6 @@ def repair_duplicates(ob):
     for cid, members in by_chain.items():
         names = {pb.name for pb in members}
         roots = [pb for pb in members if pb.parent is None or pb.parent.name not in names]
-        _i, src = find_chain(ob, cid)
         for root in sorted(roots, key=lambda b: (b.jigglekit.index, b.name)):
             run = [root]
             while True:
@@ -89,9 +89,11 @@ def repair_duplicates(ob):
             for k, pb in enumerate(run):
                 pb.jigglekit.chain_id = nid
                 pb.jigglekit.index = k
-            if src is not None:
-                ch = ob.jigglekit.chains.add()
-                ch.id = nid
+            if find_chain(ob, cid)[1] is not None:
+                ob.jigglekit.chains.add().id = nid
+                # add() moves the collection in memory: fetch both chains after it
+                ch = ob.jigglekit.chains[len(ob.jigglekit.chains) - 1]
+                src = find_chain(ob, cid)[1]
                 copy_chain_settings(src, ch)
                 ch.name = (src.name + " copy")[:40]
                 new_chains.append(ch.name)
@@ -109,8 +111,9 @@ def repair(ob):
     present = {pb.jigglekit.chain_id for pb in ob.pose.bones if pb.jigglekit.chain_id}
     # chain entries without any bone: dead references, removed
     dead = [i for i, ch in enumerate(jk.chains) if ch.id not in present]
-    for i in reversed(dead):
-        jk.chains.remove(i)
+    if dead:
+        from .create_ops import remove_chains
+        remove_chains(ob, {jk.chains[i].id for i in dead})       # also takes the Size key of a dead chain along
     jk.chain_index = min(jk.chain_index, max(0, len(jk.chains) - 1))
     # bones whose chain entry is gone: orphan bones, unlinked (they keep their pose)
     known = {ch.id for ch in jk.chains}

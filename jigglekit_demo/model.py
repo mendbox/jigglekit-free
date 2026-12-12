@@ -7,7 +7,8 @@ Object.jigglekit.chains are orphans (not simulated, note in Result)."""
 from . import ids, runtime
 from .const import DEMO_BONE_LIMIT, EDITION
 
-SIM_KEYS = ('stiffness', 'damping', 'inertia', 'gravity', 'angle_limit', 'tip_ratio', 'tip_damping', 'buckle',
+SIM_KEYS = ('shift', 'stiffness', 'damping', 'inertia', 'gravity', 'angle_limit', 'tip_ratio', 'tip_damping', 'return_damping',
+            'buckle',
             'radius', 'collide', 'influence', 'rest_contact')
 
 
@@ -293,6 +294,9 @@ def collect(ob, cap=True):
     if EDITION == 'DEMO' and cap:
         chains = _demo_cap(ob, chains, notes, idle)
     rest = [tuple(pbs[n].jigglekit.rest_q) for c in chains for n in c['bones']]
+    rest_loc = [tuple(pbs[n].jigglekit.rest_loc) if pbs[n].jigglekit.has_rest_loc else tuple(pbs[n].location)
+                for c in chains for n in c['bones']]
+    rest_loc_has = [bool(pbs[n].jigglekit.has_rest_loc) for c in chains for n in c['bones']]
     sim_names = {n for c in chains for n in c['bones']}
     colliders = []
     for ci, col in enumerate(jk.colliders):
@@ -330,13 +334,31 @@ def collect(ob, cap=True):
     n_sim = len(sim_names)
     if n_sim > 300:
         notes.append("Live simulation may be slow; bake recommended.")
-    return dict(chains=chains, colliders=colliders, rest=rest, notes=notes, idle=idle, broken=broken,
+    return dict(chains=chains, colliders=colliders, rest=rest, rest_loc=rest_loc, rest_loc_has=rest_loc_has, notes=notes, idle=idle, broken=broken,
                 ok=len(chains))
 
 
 def describe(ob):
     c = collect(ob)
     return dict(ok=c['ok'], broken=c['broken'], notes=c['notes'])
+
+
+def _unshift(ob, old, new):
+    """Bones that had Shift in the old runtime and have none in the new one (Shift set to 0, another preset,
+    the chain removed) get their rest location back: nothing writes it any more."""
+    if not getattr(old, 'model', None) or not old.model.has_shift or old.ptr != ob.as_pointer():
+        return
+    still = set() if new is None else {new.sim_names[i] for i in new.model.shift_idx}
+    pbs = ob.pose.bones
+    done = False
+    for i in old.model.shift_idx:
+        n = old.sim_names[i]
+        pb = pbs.get(n)
+        if pb is not None and n not in still:
+            pb.location = tuple(old.rest_loc[i])
+            done = True
+    if done:
+        runtime.tag(ob, 'DATA')
 
 
 def rebuild(ob):
@@ -355,8 +377,10 @@ def rebuild(ob):
     if not c['chains']:
         if old is not None and getattr(old, 'from_props', False):
             runtime.RT.pop(runtime.key(ob), None)
+            _unshift(ob, old, None)
         return None
-    rt = runtime.attach(ob, c['chains'], c['colliders'], rest_q=c['rest'], substeps=jk.substeps,
+    rt = runtime.attach(ob, c['chains'], c['colliders'], rest_q=c['rest'], rest_loc=c['rest_loc'], rest_loc_has=c['rest_loc_has'],
+                        substeps=jk.substeps,
                         gravity_vector=tuple(jk.gravity_vector), time_scale=jk.time_scale,
                         max_catchup=jk.max_catchup)
     rt.notes = notes
@@ -368,4 +392,5 @@ def rebuild(ob):
     rt.cache_max = jk.cache_max_frames
     if old is not None:
         rt.adopt(old)
+        _unshift(ob, old, rt)
     return rt

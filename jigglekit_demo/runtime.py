@@ -76,7 +76,7 @@ def chain_joints(bones, names):
 
 class ArmRT:
     def __init__(self, ob, chains, colliders=(), substeps=2, gravity_vector=(0.0, 0.0, -9.81), time_scale=1.0,
-                 max_catchup=3, tag='DATA', rest_q=None):
+                 max_catchup=3, tag='DATA', rest_q=None, rest_loc=None, rest_loc_has=None):
         self.name = ob.name
         self.key = key(ob)
         self.enabled = True
@@ -128,6 +128,9 @@ class ArmRT:
                 parent = ('ext', ext_keys.index(ekey))
             mc = {k: v for k, v in c.items() if k != 'bones'}
             mc.update(lengths=lengths, rrest=rrest, parent=parent)
+            if len(c['bones']) == 1 and (pbs[c['bones'][0]].bone.use_connect
+                                         or not pbs[c['bones'][0]].bone.use_local_location):
+                mc['shift'] = 0.0      # a connected bone ignores its location: it cannot move with the mass
             if moved.any():       # bones that do not point along the chain swing the next joint (sim.chain_tips)
                 mc['arms'] = [_m4(pbs[n].bone.matrix_local)[:3, :3].T
                               @ (tips[bi] - np.array(pbs[n].bone.head_local, dtype=np.float64)) if moved[bi] else None
@@ -144,6 +147,13 @@ class ArmRT:
         self.rest_q = q.reshape(-1, 4)[self.sim_idx].astype(np.float32)
         if rest_q is not None:                    # stored PoseBone.jigglekit.rest_q (never the last written pose)
             self.rest_q = np.asarray(rest_q, dtype=np.float32).reshape(-1, 4)
+        loc = np.zeros(self.n_pose * 3, dtype=np.float32)
+        pbs.foreach_get("location", loc)
+        self.rest_loc = loc.reshape(-1, 3)[self.sim_idx].astype(np.float32)
+        if rest_loc is not None:                  # stored PoseBone.jigglekit.rest_loc (Shift moves the bone)
+            self.rest_loc = np.asarray(rest_loc, dtype=np.float32).reshape(-1, 3)
+        self.rest_loc_has = np.asarray(rest_loc_has if rest_loc_has is not None else [False] * len(self.sim_idx),
+                                       dtype=bool)
         self.colliders = []
         for c in colliders:
             if c.get('object') or c.get('object_index') is not None:
@@ -169,6 +179,10 @@ class ArmRT:
         self.set_rest_spheres(ob, chains, index)
         self.buf16 = np.zeros(self.n_pose * 16, dtype=np.float32)
         self.buf4 = np.zeros(self.n_pose * 4, dtype=np.float32)
+        self.buf3 = np.zeros(self.n_pose * 3, dtype=np.float32)
+        self.last_off = None
+        self.last_loc = None           # Shift: the bone locations written for the last frame (absolute)
+        self.record_loc = {}
         self.last_frame = None
         self.last_q = None
         self.last_written = None       # what write() put into the pose last (float32), for Capture Rest Pose
@@ -312,7 +326,10 @@ class ArmRT:
             self.state = old.state
             self.last_frame = old.last_frame
             self.last_q = None
+            self.last_loc = None
             self.last_written = old.last_written
+            keep = ~self.rest_loc_has           # not stored: the location the first runtime saw, never a shifted one
+            self.rest_loc[keep] = old.rest_loc[keep]
         self.sim_ms = old.sim_ms
         self.timings = old.timings
         self.errors = old.errors
@@ -375,18 +392,26 @@ class ArmRT:
 
     # ------------------------------------------------------------------------------------------------ writing
 
-    def write(self, ob, q):
+    def write(self, ob, q, loc=None):
+        """q: rotations of the simulated bones. loc: their locations (absolute) when Shift is on; None = the rest
+        locations. Without Shift the location of a bone is never touched."""
         pbs = ob.pose.bones
         pbs.foreach_get("rotation_quaternion", self.buf4)
         Q = self.buf4.reshape(-1, 4)
         Q[self.sim_idx] = q
         pbs.foreach_set("rotation_quaternion", self.buf4)
+        if self.model.has_shift:
+            pbs.foreach_get("location", self.buf3)
+            Lc = self.buf3.reshape(-1, 3)
+            sh = self.sim_idx[self.model.shift_idx]
+            Lc[sh] = (self.rest_loc if loc is None else loc)[self.model.shift_idx]
+            pbs.foreach_set("location", self.buf3)
         self.last_written = Q[self.sim_idx]            # fancy index: a copy
         tag(ob, self.tag)
 
     def write_rest(self, ob):
         t0 = time.perf_counter()
-        self.write(ob, self.rest_q)
+        self.write(ob, self.rest_q, None)
         self.pre_times.append(time.perf_counter() - t0)
 
     # --------------------------------------------------------------------------------------------- frame step
@@ -405,7 +430,7 @@ class ArmRT:
             if q is not None:
                 if getattr(depsgraph, 'mode', 'VIEWPORT') == 'RENDER':
                     flush_animation(ob, ob.evaluated_get(depsgraph))
-                self.write(ob, q)
+                self.write(ob, q, self.last_loc)
             return
         t0 = time.perf_counter()
         fr = self.read(scene, ob.evaluated_get(depsgraph), depsgraph)
@@ -418,21 +443,26 @@ class ArmRT:
         t1 = time.perf_counter()
         last = self.last_frame
         restored = False
+        off = None                                    # Shift: offsets of the bone locations of this frame
         if last is not None and f == last and self.last_q is not None and sig == self.last_sig:
             q = self.last_q
+            off = self.last_off
             restored = True
         elif last is not None and 1 <= f - last <= self.max_catchup and (self.recording or f > scene.frame_start):
             q = sim.step(self.model, self.state, fr, n_frames=f - last)
+            off = self.state.loc_out.copy()
         else:
             ent = None
             if self.use_cache and not self.recording and f > scene.frame_start:
                 ent = self.cache.get(f)
             if ent is not None and ent[0] == sig:
                 q = self.restore(ent, fr)
+                off = self.state.loc_out.copy()
                 restored = True
                 self.cache_hits += 1
             else:
                 q = sim.reset(self.model, self.state, fr)
+                off = self.state.loc_out.copy()
                 self.resets += 1
                 if not self.root_checked:
                     self.check_roots(fr)
@@ -442,11 +472,15 @@ class ArmRT:
             self.contacts_total += self.state.contacts
             if self.recording:
                 self.record[f] = np.array(q, dtype=np.float64)
+                if self.model.has_shift:
+                    self.record_loc[f] = fr.banim[:, :3, 3] + off
             elif self.use_cache:
                 self.store(f, sig, q)
         if getattr(depsgraph, 'mode', 'VIEWPORT') == 'RENDER':
             flush_animation(ob, ob.evaluated_get(depsgraph))
-        self.write(ob, q)
+        loc = (fr.banim[:, :3, 3] + off) if self.model.has_shift else None
+        self.write(ob, q, loc)
+        self.last_loc, self.last_off = loc, off
         t3 = time.perf_counter()
         self.hist[f] = np.array(q, dtype=np.float64)
         while len(self.hist) > HIST_FRAMES:
@@ -477,7 +511,7 @@ class ArmRT:
         else:
             q = self.last_q if self.last_frame == f else None
         if q is not None:
-            self.write(ob, q)
+            self.write(ob, q, self.last_loc)
 
     def check_roots(self, fr):
         """Spec 7: a chain root inside a collider gets a note in Result (the particle may stick; nothing fails)."""
@@ -507,14 +541,18 @@ class ArmRT:
         if f in c:
             del c[f]                                    # re-insert: newest last
         c[f] = (sig, np.asarray(q, dtype=np.float32), st.P.astype(np.float32), st.V.astype(np.float32),
-                st.Tprev.astype(np.float32))
+                st.Tprev.astype(np.float32),
+                (st.loc_out.copy(), st.O.copy(), st.Ov.copy(), st.hp.copy(), st.hpp.copy()) if self.model.has_shift
+                else None)
         while len(c) > self.cache_max:
             del c[next(iter(c))]                        # oldest first
 
     def restore(self, ent, fr):
         """Pose and swing state of a cached frame (float32 copy): playing on from it continues the swing."""
-        _sig, q, P, V, T = ent
+        _sig, q, P, V, T, sh = ent
         st = self.state
+        if sh is not None:
+            st.loc_out, st.O, st.Ov, st.hp, st.hpp = (x.copy() for x in sh)
         st.P = P.astype(np.float64)
         st.V = V.astype(np.float64)
         st.Tprev = T.astype(np.float64)
@@ -596,6 +634,8 @@ def restore_rest(ob, names):
         pb = pbs.get(n)
         if pb is not None and pb.rotation_mode == 'QUATERNION':
             pb.rotation_quaternion = tuple(pb.jigglekit.rest_q)
+            if pb.jigglekit.has_rest_loc:
+                pb.location = tuple(pb.jigglekit.rest_loc)
             done = True
     if done:
         tag(ob, 'DATA')
@@ -630,7 +670,7 @@ def restore_all():
         if rt is None or rt.ptr != ob.as_pointer():
             continue
         try:
-            rt.write(ob, rt.rest_q)
+            rt.write(ob, rt.rest_q, None)
         except Exception as e:  # noqa: BLE001
             print("JiggleKit: restore failed on %s: %r" % (ob.name, e))
 

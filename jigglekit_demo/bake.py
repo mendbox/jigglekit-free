@@ -9,6 +9,7 @@ by one. write_nla() / write_action() turn the recorded quaternions into LINEAR k
 Action API (docs/PROTOTYPE-NOTES.md, section 12 item 4): 4.4+ (feature test 'slots' in Action RNA) uses layered
 actions: slot, layer, keyframe strip, channelbag, F-curves; the NLA strip picks the slot up by itself. 4.2 uses
 action.fcurves. 4.5 has both; the feature test picks the layered path there."""
+import json
 import re
 
 import bpy
@@ -19,6 +20,8 @@ from .const import DEMO_BAKE_FRAMES, EDITION, FULL_URL
 
 TRACK = "JiggleKit Bake"
 TAG = "jigglekit_bake"             # custom property on the bake action: the bake_id
+LOC_TOL = 0.02          # location key tolerance (m) = reduce_tol * LOC_TOL: 0.002 -> 0.04 mm, far below what shows
+TAG_LOC = "jigglekit_bake_loc"     # custom property on the user's action: JSON list of the bones whose location curves a bake wrote
 TAG_KEYS = "jigglekit_bake_keys"   # custom property on the user's action a Target: Action bake wrote into
 ROT_PATH = re.compile(r'^pose\.bones\["((?:[^"\\]|\\.)*)"\]\.(rotation_quaternion|rotation_euler|rotation_axis_angle)$')
 _LINEAR = None
@@ -26,6 +29,9 @@ _LINEAR = None
 
 class BakeError(Exception):
     pass
+
+
+LOC_PATH = re.compile(r'^pose\.bones\["((?:[^"\\]|\\.)*)"\]\.location$')
 
 
 def layered():
@@ -65,8 +71,8 @@ def key_frames(start, end, step):
     return fr
 
 
-def bone_path(name):
-    return 'pose.bones["%s"].rotation_quaternion' % bpy.utils.escape_identifier(name)
+def bone_path(name, prop='rotation_quaternion'):
+    return 'pose.bones["%s"].%s' % (bpy.utils.escape_identifier(name), prop)
 
 
 def _unescape(s):
@@ -109,8 +115,15 @@ def chain_bone_names(ob):
 # ---------------------------------------------------------------------------------------------------- record
 
 def record(scene, ob, start, end, warmup, progress=None, fail_at=None):
-    """Run the simulation over start - warmup .. end through the frame handler. Returns (names, Q) with
-    Q (end - start + 1, N, 4) float64 (sign-continuous, spec 5.2). The caller restores the frame. Not for an
+    """(names, Q) of record_full(): the rotations only (the location of Shift bones is in record_full)."""
+    names, Q, _ln, _L = record_full(scene, ob, start, end, warmup, progress, fail_at)
+    return names, Q
+
+
+def record_full(scene, ob, start, end, warmup, progress=None, fail_at=None):
+    """Run the simulation over start - warmup .. end through the frame handler. Returns (names, Q, loc_names, L) with
+    Q (end - start + 1, N, 4) float64 (sign-continuous, spec 5.2); L (end - start + 1, M, 3) float64 absolute
+    locations of the M Shift bones loc_names (the chains with Shift > 0), or loc_names [] and L None. The caller restores the frame. Not for an
     armature with an active bake (the baked keys would be simulated twice). Free edition: end is cut by
     free_range(), so Q has at most DEMO_BAKE_FRAMES frames."""
     end, _asked = free_range(start, end)
@@ -141,12 +154,21 @@ def record(scene, ob, start, end, warmup, progress=None, fail_at=None):
         if missing:
             raise BakeError("Frame %d was not simulated." % missing[0])
         Q = np.stack([rt.record[f] for f in range(start, end + 1)])
-        return list(rt.sim_names), Q
+        names = list(rt.sim_names)
+        if rt.model.has_shift:
+            miss = [f for f in range(start, end + 1) if f not in rt.record_loc]
+            if miss:
+                raise BakeError("Frame %d has no recorded location." % miss[0])
+            sidx = rt.model.shift_idx
+            L = np.stack([rt.record_loc[f][sidx] for f in range(start, end + 1)])
+            return names, Q, [names[i] for i in sidx], L
+        return names, Q, [], None
     finally:
         rt_now = runtime.RT.get(runtime.key(ob))
         if rt_now is not None:
             rt_now.recording = False
             rt_now.record = {}
+            rt_now.record_loc = {}
         runtime.BAKING.discard(runtime.key(ob))
         runtime.RT.pop(runtime.key(ob), None)
 
@@ -201,20 +223,34 @@ def _fill(fc, x, y):
     fc.update()
 
 
-def _curves(names, frames, Q, reduce_tol=None):
-    """(bone name, index, x, y) for every F-curve to write; keys reduced when reduce_tol is set."""
+def _curves(names, frames, Q, reduce_tol=None, loc=None):
+    """(bone name, index, x, y, property) for every F-curve to write; keys reduced when reduce_tol is set. loc = (bone
+    names, L (frames, M, 3)): the location curves of the Shift bones, with the tolerance reduce_tol * LOC_TOL."""
     x_all = np.asarray(frames, dtype=np.float64)
+    L = None if loc is None or not len(loc[0]) else np.asarray(loc[1])
     if EDITION == 'DEMO' and len(x_all) and x_all[-1] - x_all[0] >= DEMO_BAKE_FRAMES:   # never reached through
         keep = x_all - x_all[0] < DEMO_BAKE_FRAMES                                     # record(); see free_range
         x_all, Q = x_all[keep], np.asarray(Q)[keep]
+        if L is not None:
+            L = L[keep]
     for b, name in enumerate(names):
         for i in range(4):
             y = Q[:, b, i]
             if reduce_tol is not None:
                 k = reduce_keys(x_all, y, reduce_tol)
-                yield name, i, x_all[k], y[k]
+                yield name, i, x_all[k], y[k], 'rotation_quaternion'
             else:
-                yield name, i, x_all, y
+                yield name, i, x_all, y, 'rotation_quaternion'
+    if L is not None:
+        tol = None if reduce_tol is None else reduce_tol * LOC_TOL
+        for b, name in enumerate(loc[0]):
+            for i in range(3):
+                y = L[:, b, i]
+                if tol is not None:
+                    k = reduce_keys(x_all, y, tol)
+                    yield name, i, x_all[k], y[k], 'location'
+                else:
+                    yield name, i, x_all, y, 'location'
 
 
 def new_bake_action(ob, bake_id):
@@ -223,6 +259,14 @@ def new_bake_action(ob, bake_id):
     if not layered():
         act.id_root = 'OBJECT'
     return act
+
+
+def _is_replaced(path, want, want_loc):
+    m = ROT_PATH.match(path)
+    if m and _unescape(m.group(1)) in want:
+        return True
+    m = LOC_PATH.match(path)
+    return bool(m) and _unescape(m.group(1)) in want_loc
 
 
 def write_curves_new_action(act, ob, curves):
@@ -234,8 +278,8 @@ def write_curves_new_action(act, ob, curves):
         strip = layer.strips.new(type='KEYFRAME')
         cb = strip.channelbags.new(slot)
         groups = {}
-        for name, i, x, y in curves:
-            fc = cb.fcurves.new(bone_path(name), index=i)
+        for name, i, x, y, prop in curves:
+            fc = cb.fcurves.new(bone_path(name, prop), index=i)
             g = groups.get(name)
             if g is None:
                 g = groups[name] = cb.groups.new(name)
@@ -244,20 +288,20 @@ def write_curves_new_action(act, ob, curves):
             n_fc += 1
             n_keys += len(x)
         return n_fc, n_keys, slot
-    for name, i, x, y in curves:
-        fc = act.fcurves.new(bone_path(name), index=i, action_group=name)
+    for name, i, x, y, prop in curves:
+        fc = act.fcurves.new(bone_path(name, prop), index=i, action_group=name)
         _fill(fc, x, y)
         n_fc += 1
         n_keys += len(x)
     return n_fc, n_keys, None
 
 
-def write_nla(ob, names, frames, Q, bake_id, reduce_tol=None):
+def write_nla(ob, names, frames, Q, bake_id, reduce_tol=None, loc=None):
     """New action JK_<armature>_<bake_id> on a new NLA track 'JiggleKit Bake' (strip REPLACE, influence 1)."""
     act = new_bake_action(ob, bake_id)
     track = None
     try:
-        n_fc, n_keys, slot = write_curves_new_action(act, ob, _curves(names, frames, Q, reduce_tol))
+        n_fc, n_keys, slot = write_curves_new_action(act, ob, _curves(names, frames, Q, reduce_tol, loc))
         ad = ob.animation_data or ob.animation_data_create()
         track = ad.nla_tracks.new()
         track.name = TRACK
@@ -275,7 +319,7 @@ def write_nla(ob, names, frames, Q, bake_id, reduce_tol=None):
         raise
 
 
-def write_action(ob, names, frames, Q, reduce_tol=None, bake_id=None):
+def write_action(ob, names, frames, Q, reduce_tol=None, bake_id=None, loc=None):
     """Target ACTION: keys go into the active action (created when there is none); rotation F-curves of the
     simulated bones are replaced, every other F-curve is kept. The action is tagged with the bake_id so that
     Clear Bake finds the keys again."""
@@ -286,8 +330,9 @@ def write_action(ob, names, frames, Q, reduce_tol=None, bake_id=None):
         act = bpy.data.actions.new("%sAction" % ob.name)
         if not layered():
             act.id_root = 'OBJECT'
-    curves = list(_curves(names, frames, Q, reduce_tol))
+    curves = list(_curves(names, frames, Q, reduce_tol, loc))
     want = set(names)
+    want_loc = set(loc[0]) if loc is not None else set()
     n_fc = n_keys = 0
     if layered():
         if created:
@@ -319,12 +364,11 @@ def write_action(ob, names, frames, Q, reduce_tol=None, bake_id=None):
             strip = layer.strips.new(type='KEYFRAME') if not len(layer.strips) else layer.strips[0]
             cb = strip.channelbags.new(slot)
         for fc in list(cb.fcurves):
-            m = ROT_PATH.match(fc.data_path)
-            if m and _unescape(m.group(1)) in want:
+            if _is_replaced(fc.data_path, want, want_loc):
                 cb.fcurves.remove(fc)
         groups = {g.name: g for g in cb.groups}
-        for name, i, x, y in curves:
-            fc = cb.fcurves.new(bone_path(name), index=i)
+        for name, i, x, y, prop in curves:
+            fc = cb.fcurves.new(bone_path(name, prop), index=i)
             g = groups.get(name)
             if g is None:
                 g = groups[name] = cb.groups.new(name)
@@ -336,30 +380,39 @@ def write_action(ob, names, frames, Q, reduce_tol=None, bake_id=None):
         if created:
             ad.action = act
         for fc in list(act.fcurves):
-            m = ROT_PATH.match(fc.data_path)
-            if m and _unescape(m.group(1)) in want:
+            if _is_replaced(fc.data_path, want, want_loc):
                 act.fcurves.remove(fc)
-        for name, i, x, y in curves:
-            fc = act.fcurves.new(bone_path(name), index=i, action_group=name)
+        for name, i, x, y, prop in curves:
+            fc = act.fcurves.new(bone_path(name, prop), index=i, action_group=name)
             _fill(fc, x, y)
             n_fc += 1
             n_keys += len(x)
     if bake_id:
         act[TAG_KEYS] = bake_id
+        if want_loc:
+            act[TAG_LOC] = json.dumps(sorted(want_loc))
     return dict(action=act.name, curves=n_fc, keys=n_keys)
 
 
 # ----------------------------------------------------------------------------------------------------- clear
 
 def remove_baked_keys(act, names):
-    """Remove the rotation_quaternion F-curves of the bones from the action (every slot / channelbag): the keys
-    a Target: Action bake wrote. Returns the number of removed curves."""
+    """Remove the rotation_quaternion F-curves of the bones from the action (every slot / channelbag), and the
+    location F-curves of the bones the bake tagged (TAG_LOC: Shift bones): the keys a Target: Action bake
+    wrote. Returns the number of removed curves."""
     want = set(names)
+    try:
+        want_loc = set(json.loads(act.get(TAG_LOC, "[]"))) & want
+    except (TypeError, ValueError):
+        want_loc = set()
     n = 0
 
     def baked(fc):
         m = ROT_PATH.match(fc.data_path)
-        return bool(m) and m.group(2) == "rotation_quaternion" and _unescape(m.group(1)) in want
+        if m and m.group(2) == "rotation_quaternion" and _unescape(m.group(1)) in want:
+            return True
+        m = LOC_PATH.match(fc.data_path)
+        return bool(m) and _unescape(m.group(1)) in want_loc
 
     if layered() and hasattr(act, "layers"):
         for layer in act.layers:
@@ -404,6 +457,8 @@ def clear(ob):
             if a.get(TAG_KEYS) == jk.bake_id:
                 n = remove_baked_keys(a, names)
                 del a[TAG_KEYS]
+                if TAG_LOC in a:
+                    del a[TAG_LOC]
                 if n:
                     removed.append("%d key curves in \"%s\"" % (n, a.name))
     if st is not None:

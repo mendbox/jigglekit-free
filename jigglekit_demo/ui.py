@@ -10,7 +10,7 @@ import textwrap
 
 import bpy
 
-from . import bake, model, presets, runtime
+from . import bake, model, presets, props, runtime
 from .const import DEMO_BAKE_FRAMES, DEMO_BONE_LIMIT, EDITION, RESULT, TAB
 from .create_ops import active_chain
 from .ops import context_armature
@@ -84,7 +84,11 @@ class JIGGLEKIT_PT_main(_Panel, bpy.types.Panel):
             box.operator("wm.url_open", text="Get full version").url = STORE_URL
         arm = context_armature(context)
         if arm is None:
-            layout.label(text="Select an armature or a skinned mesh", icon='ARMATURE_DATA')
+            ob = context.active_object
+            if ob is not None and ob.type == 'MESH':
+                layout.label(text="No skeleton: Create adds a simple one", icon='ARMATURE_DATA')
+            else:
+                layout.label(text="Select a mesh or an armature", icon='ARMATURE_DATA')
             return
         jk = arm.jigglekit
         capped = model.CAPPED.get(arm.name) if EDITION == 'DEMO' else None
@@ -129,6 +133,8 @@ class JIGGLEKIT_PT_create(_Sub, bpy.types.Panel):
         sub.enabled = ui.weight_mode == 'CARVE'
         sub.prop(ui, "falloff")
         sub.prop(ui, "core")
+        if presets.spread(ui.region) > 0.0 or ui.spread > 0.0:
+            col.prop(ui, "spread")
         sub.prop(ui, "max_influences")
         col.prop(ui, "parent_mode")
         layout.operator("jigglekit.create_from_selection", icon='BONE_DATA')
@@ -181,13 +187,31 @@ class JIGGLEKIT_PT_chains(_Sub, bpy.types.Panel):
         col = layout.column()
         col.use_property_split = True
         col.use_property_decorate = False
-        for k in ("stiffness", "damping", "inertia", "gravity", "angle_limit", "tip_ratio", "tip_damping", "buckle"):
+        sub = col.column()
+        sub.enabled = (ch.weight_base or ch.preset) in presets.NAMES   # worked out from the last preset applied
+        sub.prop(ch, "weight", slider=True)
+        base = ch.weight_base or ch.preset
+        if props.size_ready(ch):
+            col.prop(ch, "size", slider=True)
+        elif base in presets.SIZE:          # chains on existing bones have no shape key yet
+            col.operator("jigglekit.add_size", icon='FULLSCREEN_ENTER')
+        if ch.shift > 0.0 or (base in presets.NAMES and presets.get(base)['kind'] == 'COMPACT'):
+            row = col.row(align=True)
+            row.prop(ch, "shift_on", text="Shift")
+            sub = row.row(align=True)
+            sub.enabled = ch.shift_on
+            sub.prop(ch, "shift", text="", slider=True)
+        if props.twin_of_any(ch):
+            col.prop(ch, "twin_sync")
+        for k in ("stiffness", "damping", "inertia", "gravity", "angle_limit", "tip_ratio", "tip_damping",
+                  "return_damping", "buckle"):
             col.prop(ch, k)
         sub = col.column()
         sub.active = not (ch.mesh_radius and measured_radius(arm, ch))
         sub.prop(ch, "radius")
         for k in ("mesh_radius", "rest_contact", "collide", "influence"):
             col.prop(ch, k)
+        layout.operator("jigglekit.split_chain", text="Split Selected Bones", icon='MOD_BOOLEAN')
         row = layout.row(align=True)
         row.operator("jigglekit.copy_chain_settings", text="Copy to Selected", icon='COPYDOWN')
         row.operator("jigglekit.remove_chain", text="Remove", icon='X')

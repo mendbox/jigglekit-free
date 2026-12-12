@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Chain, simulation, bake and maintenance operators (spec 4.3, 5.6)."""
+import math
 import time
 
 import bpy
@@ -7,6 +8,7 @@ from bpy.props import BoolProperty, EnumProperty, IntProperty
 
 from . import bake, ids, model, presets, props, runtime
 from .create_ops import active_chain, find_armature, remove_chains, write_result
+from .sim import CHAIN_COUNT_MAX, CHAIN_COUNT_MIN, CHAIN_REF_BONES
 
 MANUAL_URL = "https://mendboxstudio.com/docs/jigglekit"
 
@@ -109,6 +111,17 @@ class JIGGLEKIT_OT_apply_preset(_ChainOp, bpy.types.Operator):
             lens = [pb.bone.length for pb in arm.pose.bones if pb.jigglekit.chain_id == ch.id]
             presets.apply_to_chain(ch, self.preset, props.applying,
                                    mean_bone_length=(sum(lens) / len(lens)) if lens else None)
+        for ch in chains:              # a grown part stays heavier after a new preset
+            if ch.size > 0.0:
+                props.apply_weight(ch)
+        if not self.all_chains:        # the other side of a mirrored pair gets the same preset
+            tw = props.twin_of(chains[0])
+            if tw is not None:
+                lens = [pb.bone.length for pb in arm.pose.bones if pb.jigglekit.chain_id == tw.id]
+                presets.apply_to_chain(tw, self.preset, props.applying,
+                                       mean_bone_length=(sum(lens) / len(lens)) if lens else None)
+                if tw.size > 0.0:
+                    props.apply_weight(tw)
         arm.jigglekit.version += 1
         _result(context, "apply_preset", preset=self.preset, counts=dict(chains=len(chains)))
         return {'FINISHED'}
@@ -137,6 +150,131 @@ class JIGGLEKIT_OT_copy_chain_settings(_ChainOp, bpy.types.Operator):
                 n += 1
         arm.jigglekit.version += 1
         _result(context, "copy_chain_settings", counts=dict(chains=n))
+        return {'FINISHED'}
+
+
+def _split_tuning(src, lengths, lo, hi):
+    """Settings that make bones lo..hi of a chain, as a chain of their own, move as they did inside it. The
+    solver reads the sliders relative to the chain's own bones (sim.Model: chain factor, short bones against the
+    longest one, tip ratio and tip damping from the first bone to the last), so plain copies would change the
+    motion."""
+    def shape(ls):
+        total, lmax = sum(ls), max(ls)
+        cf = min(CHAIN_COUNT_MAX, max(CHAIN_COUNT_MIN, total / lmax)) / CHAIN_REF_BONES \
+            if len(ls) > 1 and lmax > 1e-12 else 1.0
+        return cf, lmax, total - ls[-1]
+
+    def at(i, ratio):
+        last = shape(lengths)[2]
+        u = sum(lengths[:i]) / last if last > 1e-12 else 0.0
+        return 1.0 + (ratio - 1.0) * u
+
+    cf, lmax, _last = shape(lengths)
+    cf_part, lmax_part, _last = shape(lengths[lo:hi + 1])
+    f = cf / cf_part
+    short = lmax / lmax_part if lmax_part > 1e-12 else 1.0
+    k0, d0 = at(lo, src['tip_ratio']), at(lo, src['tip_damping'])
+    k = src['stiffness'] * k0 * f * short
+    return dict(stiffness=min(1.0, k),
+                damping=1.0 - (1.0 - src['damping']) ** (d0 * f * math.sqrt(short)),
+                tip_ratio=at(hi, src['tip_ratio']) / k0,
+                tip_damping=at(hi, src['tip_damping']) / d0), k > 1.0 + 1e-6
+
+
+class JIGGLEKIT_OT_split_chain(bpy.types.Operator):
+    """Give the selected bones of a chain a chain of their own, so they can be tuned apart from the rest. They
+    keep moving as before: the sliders of both parts are recalculated for their new length. Select the first or
+    the last bones of a chain"""
+    bl_idname = "jigglekit.split_chain"
+    bl_label = "Split Selected Bones into a New Chain"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        arm = context_armature(context)
+        if arm is None or not len(arm.jigglekit.chains):
+            cls.poll_message_set("No JiggleKit chains on this armature")
+            return False
+        return True
+
+    def _fail(self, context, msg):
+        _result(context, "split_chain", ok=False, error=msg)
+        self.report({'ERROR'}, msg)
+        return {'CANCELLED'}
+
+    def execute(self, context):
+        arm = context_armature(context)
+        sel = {pb.name for pb in (context.selected_pose_bones or []) if pb.id_data == arm}
+        by_chain = {}
+        for pb in arm.pose.bones:
+            cid = pb.jigglekit.chain_id
+            if cid:
+                by_chain.setdefault(cid, []).append(pb)
+        if model.override_unsaved(arm):
+            return self._fail(context, model.OVERRIDE_REFUSE % arm.name)
+        jk = arm.jigglekit
+        plan = []                                 # checked for every chain before anything is changed
+        for i, ch in enumerate(jk.chains):
+            bones = sorted(by_chain.get(ch.id, []), key=lambda p: p.jigglekit.index)
+            hit = [k for k, pb in enumerate(bones) if pb.name in sel]
+            if not hit or len(hit) == len(bones):
+                continue                          # nothing selected here, or the whole chain: nothing to split
+            lo, hi = hit[0], hit[-1]
+            if hi - lo + 1 != len(hit) or not (lo == 0 or hi == len(bones) - 1):
+                return self._fail(context, "In chain %s select the first or the last bones in a row." % ch.name)
+            plan.append((ch.id, bones, lo, hi))
+        if not plan:
+            return self._fail(context, "Select some bones of a chain, but not all of them.")
+        made, clamped = [], False
+        for cid, bones, lo, hi in plan:
+            new_id = ids.new_id()
+            try:
+                jk.chains.add().id = new_id
+            except TypeError:
+                if made:          # keep what is done, as one undo step
+                    self.report({'WARNING'}, model.OVERRIDE_REFUSE % arm.name)
+                    break
+                return self._fail(context, model.OVERRIDE_REFUSE % arm.name)
+            # add() moves the collection in memory: fetch both chains after it
+            nc = jk.chains[len(jk.chains) - 1]
+            i, ch = ids.find_chain(arm, cid)
+            ids.copy_chain_settings(ch, nc)
+            nc.name = (ch.name + " split")[:40]
+            for k, pb in enumerate(bones[lo:hi + 1]):
+                pb.jigglekit.chain_id = new_id
+                pb.jigglekit.index = k
+            for k, pb in enumerate(bones[:lo] + bones[hi + 1:]):
+                pb.jigglekit.index = k
+            lengths = [pb.bone.length for pb in bones]
+            src = {k: getattr(ch, k) for k in ('stiffness', 'damping', 'tip_ratio', 'tip_damping')}
+            rest = (0, lo - 1) if lo else (hi + 1, len(bones) - 1)
+            for t in jk.chains:                   # the two sides no longer match bone for bone
+                if ch.twin and t.id == ch.twin:
+                    t.twin = ""
+            with props.applying():
+                nc.size_key, nc.size_obj, nc.size = ch.size_key, ch.size_obj, ch.size
+                for c, part in ((nc, (lo, hi)), (ch, rest)):
+                    values, over = _split_tuning(src, lengths, *part)
+                    clamped = clamped or over
+                    for k, v in values.items():
+                        setattr(c, k, v)
+                    # a preset or Weight would write whole-chain values over the recalculated ones
+                    c.preset, c.weight_base, c.twin = 'CUSTOM', "", ""
+                    if part[0] == part[1]:
+                        c.shift = 0.0             # a single bone would start to use a Shift that did nothing
+            made.append(nc.name)
+            index = len(jk.chains) - 1
+            if lo == 0:                           # keep the root part first: the Free limit counts in list order
+                jk.chains.move(index, i)
+                index = i
+            jk.chain_index = index
+        runtime.invalidate()
+        jk.version += 1
+        msgs = list(made)
+        if clamped:
+            msgs.append("Stiffness reached 1: the split part may move a little softer than before.")
+            self.report({'WARNING'}, msgs[-1])
+        _result(context, "split_chain", counts=dict(chains=len(made)), messages=msgs)
         return {'FINISHED'}
 
 
@@ -203,6 +341,9 @@ class JIGGLEKIT_OT_capture_rest(bpy.types.Operator):
             if max(abs(a - b) for a, b in zip(cur, pb.jigglekit.rest_q)) > 1e-7:
                 changed += 1
             pb.jigglekit.rest_q = tuple(cur)
+            if w is None:        # a bone the live simulation holds swung has Shift on it: its location is not the rest one
+                pb.jigglekit.rest_loc = tuple(pb.location)
+                pb.jigglekit.has_rest_loc = True
             n += 1
         arm.jigglekit.version += 1
         _result(context, "capture_rest", counts=dict(bones=n, changed=changed))
@@ -295,18 +436,19 @@ class JIGGLEKIT_OT_bake(bpy.types.Operator):
         wm.progress_begin(0, total)
         fail_at = self.fail_at if self.fail_at > -1000000 else None
         try:
-            names, Q = bake.record(sc, arm, start, end, jk.bake_warmup,
-                                   progress=lambda k, _n: wm.progress_update(k), fail_at=fail_at)
+            names, Q, lnames, L = bake.record_full(sc, arm, start, end, jk.bake_warmup,
+                                          progress=lambda k, _n: wm.progress_update(k), fail_at=fail_at)
             t_sim = time.perf_counter() - t0
             frames = bake.key_frames(start, end, jk.bake_step)
             Qk = Q[[f - start for f in frames]]
+            loc = (lnames, L[[f - start for f in frames]]) if L is not None else None
             tol = jk.bake_tolerance if jk.bake_reduce else None
             bid = bake.new_bake_id()
             if jk.bake_target == 'NLA':
-                info = bake.write_nla(arm, names, frames, Qk, bid, tol)
+                info = bake.write_nla(arm, names, frames, Qk, bid, tol, loc)
                 msg = "Baked %d frames of %d bones to the NLA track \"%s\"." % (len(frames), len(names), bake.TRACK)
             else:
-                info = bake.write_action(arm, names, frames, Qk, tol, bake_id=bid)
+                info = bake.write_action(arm, names, frames, Qk, tol, bake_id=bid, loc=loc)
                 msg = "Baked %d frames of %d bones into the action \"%s\"." % (len(frames), len(names),
                                                                                  info['action'])
             jk.bake_id = bid
@@ -381,6 +523,7 @@ class JIGGLEKIT_OT_open_manual(bpy.types.Operator):
 
 
 CLASSES = (JIGGLEKIT_OT_remove_chain, JIGGLEKIT_OT_apply_preset, JIGGLEKIT_OT_copy_chain_settings,
+           JIGGLEKIT_OT_split_chain,
            JIGGLEKIT_OT_reset_sim, JIGGLEKIT_OT_capture_rest, JIGGLEKIT_OT_repair, JIGGLEKIT_OT_bake,
            JIGGLEKIT_OT_clear_bake, JIGGLEKIT_OT_open_manual)
 

@@ -37,14 +37,59 @@ UI_LABELS = {
 NAMES = tuple(_TABLE)
 
 
+# Pavel 2026-12-11: the chest drops fast and comes back slowly, and the rib cage under it must not move. A narrow
+# weight band mostly inside the selection (falloff = outwards, core = inwards, shares of the region radius).
+SOFT_RETURN = {'CHEST': 0.7}      # Chest Gravity is 0.15: at 0.5 the bone rests low and swings much less
+BANDS = {'CHEST': (0.15, 0.85)}
+SHIFT = {'CHEST': 1.0}           # Pavel 2026-12-12: the chest mass moves, it does not only turn
+DEFAULT_BAND = (0.6, 0.4)
+SPREAD = {'CHEST': 1.0}          # bones of a mirrored pair point apart; 1 = 40 x (region radius / distance from the middle) degrees, max 40
+
+
+SIZE = {'CHEST'}                 # regions that get a Size slider (a shape key that grows the part)
+SIZE_WEIGHT = 0.3                # Size 1 makes the part this much heavier (added to Weight, at most 1)
+
+
+def spread(name):
+    return SPREAD.get(name, 0.0)
+
+
+def band(name):
+    """(falloff, core) of a region."""
+    return BANDS.get(name, DEFAULT_BAND)
+
+
 def get(name):
     k, bones, mirror, st, dm, ine, gr, lim, tip, tdm, bk, rr = _TABLE[name]
     return dict(kind=k, bones=bones, mirror=mirror, radius_ratio=rr,
-                physics=dict(stiffness=st, damping=dm, inertia=ine, gravity=gr,
-                             angle_limit=math.radians(lim), tip_ratio=tip, tip_damping=tdm, buckle=bk))
+                physics=dict(shift=SHIFT.get(name, 0.0), stiffness=st, damping=dm, inertia=ine, gravity=gr,
+                             angle_limit=math.radians(lim), tip_ratio=tip, tip_damping=tdm, return_damping=SOFT_RETURN.get(name, 0.0), buckle=bk))
 
 
-PHYSICS_KEYS = ('stiffness', 'damping', 'inertia', 'gravity', 'angle_limit', 'tip_ratio', 'tip_damping', 'buckle')
+PHYSICS_KEYS = ('shift', 'stiffness', 'damping', 'inertia', 'gravity', 'angle_limit', 'tip_ratio', 'tip_damping', 'return_damping',
+                'buckle')
+
+
+HEAVY = dict(stiffness=0.33, damping=0.7)     # Weight 1: these shares of the preset's spring and damping
+HEAVY_SOFT_RETURN = 0.3                       # ... a soft return eats the swing, so it goes down to this
+HEAVY_INERTIA = 1.0
+HEAVY_ANGLE = math.radians(28.0)              # 29 degrees and more creases the skin under a heavy chest bone
+
+
+def weighted(name, weight):
+    """The physics values a preset takes at Weight 0..1 (0 = the preset as it is). Heavier is a softer spring that
+    lags behind, swings further and sags more (the spring is softer under the same gravity)."""
+    base = get(name)['physics']
+    w = min(max(float(weight), 0.0), 1.0)
+
+    def to(key, target):
+        return base[key] + (target - base[key]) * w
+    soft = HEAVY['stiffness'] ** w
+    return dict(stiffness=base['stiffness'] * soft, damping=to('damping', base['damping'] * HEAVY['damping']),
+                gravity=base['gravity'],
+                return_damping=to('return_damping', min(base['return_damping'], HEAVY_SOFT_RETURN)),
+                inertia=to('inertia', max(base['inertia'], HEAVY_INERTIA)),
+                angle_limit=to('angle_limit', min(base['angle_limit'], HEAVY_ANGLE)))
 
 
 def apply_to_chain(chain, name, applying=None, mean_bone_length=None):
@@ -58,6 +103,10 @@ def apply_to_chain(chain, name, applying=None, mean_bone_length=None):
     try:
         for k in PHYSICS_KEYS:
             setattr(chain, k, p['physics'][k])
+        if hasattr(chain, 'weight'):
+            chain.weight = 0.0
+        if hasattr(chain, 'weight_base'):
+            chain.weight_base = name
         if mean_bone_length is not None:
             chain.radius = p['radius_ratio'] * float(mean_bone_length)
         chain.preset = name

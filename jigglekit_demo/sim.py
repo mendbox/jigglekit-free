@@ -26,8 +26,18 @@ except ImportError:          # imported as a top-level module (pure tests)
                        OMEGA_DT_MAX, ROT_INTERP_MAX)
 
 CHAIN_DEFAULTS = dict(stiffness=0.30, damping=0.14, inertia=0.90, gravity=0.0, angle_limit=math.radians(30.0),
-                      tip_ratio=1.0, tip_damping=1.0, buckle=0.0, radius=0.0, collide=True, influence=1.0,
+                      tip_ratio=1.0, tip_damping=1.0, return_damping=0.0, buckle=0.0, radius=0.0, collide=True,
+                      influence=1.0, shift=0.0,
                       rest_contact=False)
+SHIFT_FREQ_RATIO = 1.5       # Shift: the mass swings at this share of the rotation spring's frequency
+SHIFT_FREQ_MIN, SHIFT_FREQ_MAX = 0.8, 4.0
+SHIFT_DOWN, SHIFT_UP = 0.5, 0.8    # damping ratio while the mass moves down / up: it falls fast, returns slower
+SHIFT_GAIN = 1.3             # share of the head's acceleration that drives the mass
+SHIFT_SAG = 1.0              # share of the chain's Gravity that pulls the shifted mass down at rest
+SHIFT_SAG_CLAMP = 0.18       # soft limit of that resting sag, x bone length (the bounce keeps SHIFT_CLAMP)
+SHIFT_CLAMP = 0.25           # soft limit of the shift, x bone length
+SHIFT_REF_LEN = 0.1          # the drive is scaled by (bone length / this), between SHIFT_SCALE_MIN and _MAX: a
+SHIFT_SCALE_MIN, SHIFT_SCALE_MAX = 0.25, 2.0     # small part moves less in absolute terms, not into the clamp
 CHAIN_REF_BONES = 4.0        # chain factor: the sliders describe a chain of this many equal bones
 CHAIN_COUNT_MIN = 2.0        # ... and a chain counts as at least this many bones
 CHAIN_COUNT_MAX = 8.0        # ... and at most this many
@@ -102,11 +112,12 @@ class Model:
         self.rrest_t = np.zeros((N, 3))
         self.par = np.zeros(N, dtype=np.int64)
         per = {k: np.zeros(N) for k in ('k', 'damping', 'inertia', 'gravity', 'limit', 'radius', 'influence',
-                                        'buckle')}
+                                        'buckle', 'return_damping')}
         self.collide = np.zeros(N, dtype=bool)
         self.rest_contact = np.zeros(N, dtype=bool)
         self.rest_p = self.rest_m = None             # set_rest(): rest-pose distances, armature units
         self.steep_p = self.steep_m = None           # set_rest(): the bone does not lie on that collider
+        self.shift = np.zeros(N)                     # Shift amount of a single bone whose parent is external
         self.arm = np.zeros((N, 3))                  # head -> particle in the bone's own rest frame
         self.has_arm = False                         # some bone swings a joint that is not its tail (chain_tips)
         for ci, c in enumerate(chains):
@@ -165,6 +176,7 @@ class Model:
                 per['damping'][i] = 1.0 - (1.0 - p['damping']) ** ((1.0 + (p['tip_damping'] - 1.0) * u)
                                                                    * math.sqrt(lr) * cf)
                 per['buckle'][i] = p['buckle']
+                per['return_damping'][i] = p['return_damping']
                 per['inertia'][i] = p['inertia']
                 per['gravity'][i] = p['gravity']
                 per['limit'][i] = p['angle_limit']
@@ -175,6 +187,8 @@ class Model:
                 if j > 0:
                     self.par[i] = i - 1
             kind = c['parent'][0]
+            if kind == 'ext' and n == 1:
+                self.shift[s0] = max(0.0, float(p['shift']))
             if kind == 'ext':
                 e = int(c['parent'][1])
                 if not 0 <= e < self.n_ext:
@@ -189,6 +203,7 @@ class Model:
                 raise ValueError("parent kind must be 'ext' or 'bone'")
         self.k = per['k']
         self.damping = per['damping']
+        self.return_damping = per['return_damping']
         self.inertia = per['inertia']
         self.gravity = per['gravity']
         self.limit = per['limit']
@@ -198,6 +213,10 @@ class Model:
         self.influence = per['influence']
         self.buckle = per['buckle']
         self.omega_max = float(np.sqrt(self.k.max())) if N else 0.0
+        self.shift_idx = np.flatnonzero(self.shift > 0.0)
+        self.has_shift = bool(len(self.shift_idx))
+        self.shift_omega = 2.0 * math.pi * np.clip(SHIFT_FREQ_RATIO * np.sqrt(self.k) / (2.0 * math.pi), SHIFT_FREQ_MIN,
+                                                   SHIFT_FREQ_MAX)
         self.waves = self._waves(chains, lens)
         self.schedule = []
         for wave in self.waves:
@@ -281,6 +300,7 @@ class Model:
         self.i_rrest_t = self.rrest_t[perm]
         self.i_k = self.k[perm]
         self.i_damping = self.damping[perm]
+        self.i_return = self.return_damping[perm]
         self.i_inertia = self.inertia[perm]
         self.i_keep = (1.0 - self.inertia[perm])[:, None]
         self.i_gravity = self.gravity[perm]
@@ -386,6 +406,13 @@ class State:
         self.col_a = np.zeros((0, 3))
         self.col_b = np.zeros((0, 3))
         self.rs_c = None                # rest sphere centres of the last step (substep interpolation)
+        self.shift_fresh = True          # the first step after a reset has no acceleration (no history yet)
+        self.Oprev = np.zeros((N, 3))    # soft-limited offset of the last step (substeps interpolate from it)
+        self.O = np.zeros((N, 3))        # Shift: offset of the bone head (world), its velocity, the animated head
+        self.Ov = np.zeros((N, 3))       # at the last two steps (for the head's acceleration)
+        self.hp = np.zeros((N, 3))
+        self.hpp = np.zeros((N, 3))
+        self.loc_out = np.zeros((N, 3))  # Shift of the last step as a bone location offset (bone's own frame)
         self.valid = False
         self.nan_resets = 0
         self.contacts = 0
@@ -487,6 +514,56 @@ def _ext_interp_setup(st, fr):
     return Rc, tc, big, lc
 
 
+def _shift_heads(m, fr, Rl, tl):
+    """Animated head (world) of the bones that have Shift: external parent x local head."""
+    idx = m.shift_idx
+    e = m.par[idx] - m.N
+    return np.einsum('nij,nj->ni', fr.ext[e, :3, :3], tl[idx]) + fr.ext[e, :3, 3]
+
+
+def _shift_step(m, st, fr, Rc, tc, tl, dt_f, n_sub, g_hat):
+    """Shift: the head of a bone moves with the mass, not only turns. A damped spring on the head's offset,
+    driven by the acceleration of the animated head (the mass lags the body, falls fast and comes back slower,
+    soft limit of SHIFT_CLAMP x bone length). Updates st.O / st.Ov / st.hp / st.hpp in place and returns the
+    soft-limited offset (N,3), external order."""
+    idx = m.shift_idx
+    e = m.par[idx] - m.N
+    H0 = np.einsum('nij,nj->ni', Rc[e], tl[idx]) + tc[e]
+    a = (H0 - 2.0 * st.hp[idx] + st.hpp[idx]) / max(dt_f * dt_f, 1e-12)
+    if st.shift_fresh:                    # after a reset the heads have no history: no kick on a moving body
+        a = np.zeros_like(a)
+        st.shift_fresh = False
+    st.hpp[idx] = st.hp[idx]
+    st.hp[idx] = H0
+    w = m.shift_omega[idx]
+    gain = SHIFT_GAIN * m.shift[idx] * np.clip(m.length[idx] * fr.scale / SHIFT_REF_LEN, SHIFT_SCALE_MIN,
+                                               SHIFT_SCALE_MAX)
+    up = -g_hat if float(g_hat @ g_hat) > 0.5 else np.array([0.0, 0.0, 1.0])
+    C = SHIFT_CLAMP * m.length[idx] * fr.scale
+    o, ov = st.O[idx], st.Ov[idx]
+    sag = SHIFT_SAG * m.gravity[idx][:, None] * fr.gravity[None, :]
+    n_sub = int(min(64, max(n_sub, math.ceil(float(w.max()) * dt_f / 0.5))))     # stable for any step size
+    h = dt_f / n_sub
+    rest = gain[:, None] * sag / (w * w)[:, None]          # where the spring settles under the sag alone
+    for _ in range(n_sub):
+        z = np.where((ov @ up) < 0.0, SHIFT_DOWN, SHIFT_UP)
+        ov = ov + h * (-(w * w)[:, None] * o - (2.0 * z * w)[:, None] * ov - gain[:, None] * (a - sag))
+        o = o + h * ov
+        d = o - rest
+        n = np.sqrt(np.einsum('nj,nj->n', d, d))
+        o = rest + d * (np.minimum(1.0, 3.0 * C / np.maximum(n, 1e-300)))[:, None]
+    if not (np.isfinite(o).all() and np.isfinite(ov).all()):
+        o, ov = np.zeros_like(o), np.zeros_like(ov)
+    st.O[idx], st.Ov[idx] = o, ov
+
+    def soft(v, lim):          # direction kept, length limited softly
+        n = np.sqrt(np.einsum('nj,nj->n', v, v))
+        return v * (lim * np.tanh(n / np.maximum(lim, 1e-300)) / np.maximum(n, 1e-300))[:, None]
+    out = np.zeros((m.N, 3))
+    out[idx] = soft(rest, SHIFT_SAG_CLAMP * m.length[idx] * fr.scale) + soft(o - rest, C)
+    return out
+
+
 def reset(m, st, fr):
     """Initial state on the current animated pose (spec 5.2): P = T, V = 0. Returns q_anim (N,4)."""
     N, E = m.N, m.n_ext
@@ -507,6 +584,15 @@ def reset(m, st, fr):
     st.P[:] = st.T
     st.Tprev[:] = st.T
     st.V[:] = 0.0
+    st.O[:] = 0.0
+    st.Ov[:] = 0.0
+    st.Oprev[:] = 0.0
+    st.loc_out[:] = 0.0
+    st.shift_fresh = True
+    if m.has_shift:
+        h0 = _shift_heads(m, fr, Rl, tl)
+        st.hp[m.shift_idx] = h0
+        st.hpp[m.shift_idx] = h0
     st.ext_R = fr.ext[:, :3, :3].copy()
     st.ext_t = fr.ext[:, :3, 3].copy()
     st.col_a = fr.col_a.copy()
@@ -545,6 +631,8 @@ def step(m, st, fr, n_frames=1):
     k = np.minimum(m.i_k, (K_CLAMP_OMEGA_DT / dt) ** 2)
     ret = (1.0 - m.i_damping) ** (DAMP_RATE * dt)
     c_ret = ret[:, None]
+    c_back = m.i_return[:, None]                             # Soft Return, 0 = off
+    slow_return = bool(m.i_return.any())
     c_ref = ((1.0 - ret) * m.i_inertia * inv_dt)[:, None]     # V_ref (1 - ret) = inertia delta / dt (1 - ret)
     c_k = (dt * k)[:, None]
     dt_ag = (dt * m.i_gravity)[:, None] * fr.gravity[None, :]
@@ -563,6 +651,13 @@ def step(m, st, fr, n_frames=1):
     LL[:, :, 4] += LL[:, :, 3]
     Rc, tc, big, lc = _ext_interp_setup(st, fr)
     Rp0, tp0 = st.ext_R, st.ext_t
+    Oi = None
+    if m.has_shift:
+        _Rl, tl_ = _lloc(m, fr)
+        Oext = _shift_step(m, st, fr, Rc, tc, tl_, dt_f, n_sub, g_hat)
+        Oi = Oext if m.identity else Oext[perm]
+        Oi0 = st.Oprev if m.identity else st.Oprev[perm]
+        st.Oprev = Oext.copy()
     C = len(fr.col_a)
     use_col = C > 0 and bool(m.collide.any())
     if use_col:
@@ -633,6 +728,10 @@ def step(m, st, fr, n_frames=1):
             Ra = M[:, :, :3]
             H = M[:, :, 3] + tp
             T = M[:, :, 4] + tp
+            if Oi is not None:
+                Os = Oi0[sl] + alpha * (Oi[sl] - Oi0[sl])      # Shift: the head moves with the mass, the tail with it
+                H = H + Os
+                T = T + Os
             D = T - H
             L = np.sqrt(np.einsum('nj,nj->n', D, D))
             da = _unit_rows(D, L, None)
@@ -658,6 +757,12 @@ def step(m, st, fr, n_frames=1):
             # makes the result depend on fps and substeps (checks const_velocity, fps_equiv, substeps_equiv).
             # Static target: delta = 0, identical to the spec formula (period, damping, presets unchanged).
             spring *= c_k[sl]
+            if slow_return:
+                # Soft Return: a spring that pushes out at full strength and pulls back softly. While the tail is
+                # already moving toward the target (relative to the carried velocity) a share of this substep's
+                # spring impulse is left out. Drops stay as they are, the way back is slow, static sag unchanged.
+                v_in = np.einsum('nj,nj->n', Vi - (m.i_inertia[sl] * inv_dt)[:, None] * delta, T - Pi)
+                spring *= 1.0 - c_back[sl] * (v_in > 0.0)[:, None]
             Vi += spring
             Pi += dt * Vi
             if push is not None:
@@ -744,6 +849,9 @@ def step(m, st, fr, n_frames=1):
     st.contacts = contacts
     u, th = _axis_angle(da_last, ds_last)
     q = _outputs(m, st, fr, Rp_last, u, th)
+    if Oi is not None:
+        F = np.matmul(Rp_last, m.rrest_R)
+        st.loc_out[:] = np.einsum('nji,nj->ni', F, Oext) / max(fr.scale * fr.scale, 1e-300)
     _nan_guard(m, st, fr, q)
     st.q_prev = q.copy()
     return q
@@ -1015,6 +1123,8 @@ def _nan_guard(m, st, fr, q):
         st.P[sl] = T
         st.Tprev[sl] = T
         st.V[sl] = 0.0
+        st.O[sl] = st.Ov[sl] = st.Oprev[sl] = st.loc_out[sl] = 0.0
+        st.shift_fresh = True
         q[sl] = fr.q_anim[sl]
     st.nan_resets += len(chains)
 

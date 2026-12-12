@@ -202,8 +202,8 @@ def face_pairs(loop_verts, loop_poly, sel):
     return np.stack([lv[first][inv], lv], axis=1)
 
 
-def count_parts(n_verts, edges, sel, pairs=None):
-    """Number of separate parts of the selection: connected components of the selected vertices over edges
+def part_labels(n_verts, edges, sel, pairs=None):
+    """A label per vertex naming its separate part of the selection (-1 = not selected): connected components of the selected vertices over edges
     with both ends selected, plus the extra pairs (face_pairs). A selected vertex that touches no other
     selected vertex is a part of its own."""
     sel = np.asarray(sel, dtype=bool)
@@ -223,7 +223,16 @@ def count_parts(n_verts, edges, sel, pairs=None):
         ra, rb = find(a), find(b)
         if ra != rb:
             parent[ra] = rb
-    return len({find(i) for i in np.flatnonzero(sel).tolist()})
+    out = np.full(n_verts, -1, dtype=np.int64)
+    for i in np.flatnonzero(sel).tolist():
+        out[i] = find(i)
+    return out
+
+
+def count_parts(n_verts, edges, sel, pairs=None):
+    """Number of separate parts of the selection (see part_labels)."""
+    lab = part_labels(n_verts, edges, sel, pairs)
+    return len(np.unique(lab[lab >= 0]))
 
 
 def edge_step(edges, w):
