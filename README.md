@@ -15,11 +15,11 @@ What you can jiggle: chest, hips and glutes, thighs, belly, hair, ears, tail, cl
 
 **Works on Windows, macOS and Linux (Blender 4.2+).**
 
-[Download the latest release](https://github.com/mendbox/jigglekit-free/releases/latest) · [Trailer on YouTube](https://youtu.be/to3ti_8YJAQ)
+[Download the latest release](https://github.com/mendbox/jigglekit-free/releases/latest) · [Trailer on YouTube](https://youtu.be/LmtkcGdCiQA)
 
 [Free demo project with a step-by-step tutorial](https://github.com/mendbox/jigglekit-free/releases/download/demo-project/JiggleKit-demo-project.zip)
 
-[![JiggleKit trailer](https://img.youtube.com/vi/to3ti_8YJAQ/hqdefault.jpg)](https://youtu.be/to3ti_8YJAQ)
+[![JiggleKit trailer](https://img.youtube.com/vi/LmtkcGdCiQA/hqdefault.jpg)](https://youtu.be/LmtkcGdCiQA)
 
 ![One click from a selected area to jiggle bones](docs/img/one_click.webp)
 *Hair, tail and cloth on a character, set up from a selected area of the mesh.*
