@@ -15,6 +15,8 @@ JiggleKit Free is a free, open-source Blender add-on for jiggle physics on bones
 
 [Download the latest release](https://github.com/mendbox/jigglekit-free/releases/latest) · [Trailer on YouTube](https://youtu.be/to3ti_8YJAQ)
 
+[Free demo project with a step-by-step tutorial](https://github.com/mendbox/jigglekit-free/releases/download/demo-project/JiggleKit-demo-project.zip)
+
 [![JiggleKit trailer](https://img.youtube.com/vi/to3ti_8YJAQ/hqdefault.jpg)](https://youtu.be/to3ti_8YJAQ)
 
 ![One click from a selected area to jiggle bones](docs/img/one_click.webp)
