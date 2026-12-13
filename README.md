@@ -11,6 +11,8 @@ Website: https://mendboxstudio.com · Manual: https://mendboxstudio.com/docs/jig
 
 JiggleKit Free is a free, open-source Blender add-on for jiggle physics on bones. Select an area of your character mesh, press **Create Jiggle from Selection**, and it places the bone or bone chain, blends the weights into your existing weights and turns on live spring physics. Hair, tails, ears, cloth flaps, accessories. It has **every feature of the full version**, with two limits: **8 simulated bones** per file and **Bake to Keyframes up to 250 frames** per bake.
 
+What you can jiggle: chest, hips and glutes, thighs, belly, hair, ears, tail, cloth flaps, accessories, and any other part with the Generic preset.
+
 **Works on Windows, macOS and Linux (Blender 4.2+).**
 
 [Download the latest release](https://github.com/mendbox/jigglekit-free/releases/latest) · [Trailer on YouTube](https://youtu.be/to3ti_8YJAQ)
