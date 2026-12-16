@@ -218,6 +218,10 @@ class JigglekitBone(bpy.types.PropertyGroup):
     rest_q: FloatVectorProperty(name="Rest Rotation", size=4, default=(1.0, 0.0, 0.0, 0.0),
                                 description="Authored rotation of the bone when its rotation is not animated",
                                 options={'HIDDEN'}, override=OV)
+    rest_scale: FloatVectorProperty(name="Rest Scale", size=3, default=(1.0, 1.0, 1.0), options={'HIDDEN'},
+                                    override=OV, description="Authored scale of the bone, kept while Squash & "
+                                                             "Stretch writes the scale")
+    has_rest_scale: BoolProperty(name="Has Rest Scale", default=False, options={'HIDDEN'}, override=OV)
     radius: FloatProperty(name="Mesh Radius", subtype='DISTANCE', default=0.0, min=0.0, max=10.0,
                           options={'HIDDEN'}, override=OV,
                           description="Collision radius at the bone tail measured from the mesh around the bone "
@@ -388,6 +392,9 @@ class JigglekitArmature(bpy.types.PropertyGroup):
     use_baked: BoolProperty(name="Use Bake", default=False, update=bump, override=OV,
                             description="A bake is active: live simulation is paused so the jiggle is not applied "
                                         "twice")
+    stretch: FloatProperty(name="Squash & Stretch", default=0.0, min=0.0, max=1.0, update=bump, override=OV,
+                          description="Bones get longer when yanked and shorter when stopped, keeping their volume. "
+                                      "0 = off")
     bake_id: StringProperty(name="Bake ID", options={'HIDDEN'}, override=OV,
                             description="ID of the bake action and NLA strip created by JiggleKit")
     version: IntProperty(name="Version", default=0, options={'HIDDEN'},

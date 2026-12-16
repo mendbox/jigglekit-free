@@ -6,7 +6,7 @@ Website: https://mendboxstudio.com · Manual: https://mendboxstudio.com/docs/jig
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/mendbox/jigglekit-free)](https://github.com/mendbox/jigglekit-free/releases/latest)
 
-> **Get the full version: unlimited bones, unlimited bake, same add-on, same files. [JiggleKit on Gumroad](https://mendbox.gumroad.com/l/jigglekit) - $12 launch price.**
+> **Get the full version: unlimited bones, unlimited bake, same add-on, same files. [JiggleKit on Gumroad](https://mendbox.gumroad.com/l/jigglekit) - $12.**
 > Site: [mendboxstudio.com](https://mendboxstudio.com) · Free updates: [mendboxstudio.com/updates](https://mendboxstudio.com/updates)
 
 JiggleKit Free is a free, open-source Blender add-on for jiggle physics on bones. Select an area of your character mesh, press **Create Jiggle from Selection**, and it places the bone or bone chain, blends the weights into your existing weights and turns on live spring physics. Hair, tails, ears, cloth flaps, accessories. It has **every feature of the full version**, with two limits: **8 simulated bones** per file and **Bake to Keyframes up to 250 frames** per bake.
@@ -75,6 +75,10 @@ The simulation can be turned off and on for the whole rig, so you can compare wi
 
 ![Bake to keyframes](docs/img/bake.webp)
 
+## New in 1.2
+
+- **Squash & Stretch** slider: jiggle bones stretch and squash with the motion.
+
 ## New in 1.1
 
 - **Weight, Shift, Size and Spread** controls for soft parts.
@@ -84,7 +88,7 @@ The simulation can be turned off and on for the whole rig, so you can compare wi
 
 ## Install
 
-1. Download `jigglekit_demo-1.1.1.zip` from the [latest release](https://github.com/mendbox/jigglekit-free/releases/latest). Do not unzip it.
+1. Download `jigglekit_demo-1.2.0.zip` from the [latest release](https://github.com/mendbox/jigglekit-free/releases/latest). Do not unzip it.
 2. In Blender: **Edit > Preferences > Get Extensions**, open the menu in the top right corner (the arrow), choose **Install from Disk...** and pick the zip. (You can also drag the zip into the Blender window.)
 3. Make sure the add-on is switched on. The panel is in the 3D Viewport sidebar (press **N**), tab **JiggleKit**.
 
@@ -97,11 +101,11 @@ Works on Windows, macOS and Linux (Blender 4.2+). Pure Python with the numpy tha
 
 Not limited: the live simulation (any scene length), colliders, all regions and presets, Buckle and Tip Damping.
 
-**The full version has no bone limit and no bake limit.** Files made in Free open in the full version without conversion, and the full version replays them identically. Get it here: [JiggleKit on Gumroad](https://mendbox.gumroad.com/l/jigglekit) ($12 launch price).
+**The full version has no bone limit and no bake limit.** Files made in Free open in the full version without conversion, and the full version replays them identically. Get it here: [JiggleKit on Gumroad](https://mendbox.gumroad.com/l/jigglekit) ($12).
 
 ## Limits
 
-- Rotation-only bone physics: no bone stretch and no soft-body mesh.
+- Bone physics only: no soft-body mesh.
 - Collision with spheres and capsules only. No mesh collision and no self collision.
 - One-way: the tip does not pull the root, and the body does not react to the jiggle.
 - Live speed depends on your rig; the panel shows it. On heavy characters, bake.
@@ -122,7 +126,7 @@ The characters are not included in this repository.
 
 JiggleKit Free is the same add-on with an 8-bone cap and a 250-frame bake cap. For characters with more hair, tails, ears and cloth, and for longer bakes:
 
-**[Get JiggleKit (unlimited bones, unlimited bake) on Gumroad - $12 launch price](https://mendbox.gumroad.com/l/jigglekit)**
+**[Get JiggleKit (unlimited bones, unlimited bake) on Gumroad - $12](https://mendbox.gumroad.com/l/jigglekit)**
 
 Site: https://mendboxstudio.com · Updates: https://mendboxstudio.com/updates · Support: support@mendboxstudio.com
 

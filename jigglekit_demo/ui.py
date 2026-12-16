@@ -105,6 +105,7 @@ class JIGGLEKIT_PT_main(_Panel, bpy.types.Panel):
         row.label(text=arm.name, icon='ARMATURE_DATA')
         row.prop(jk, "enabled", text="Live", toggle=True)
         draw_status(layout, arm)
+        layout.prop(jk, "stretch", slider=True)
         row = layout.row()
         row.operator("jigglekit.reset_sim", text="Reset", icon='FILE_REFRESH')
         rt = runtime.RT.get(runtime.key(arm))

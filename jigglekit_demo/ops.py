@@ -421,6 +421,9 @@ class JIGGLEKIT_OT_bake(bpy.types.Operator):
             err = "Exit NLA tweak mode first."
         elif jk.bake_target == 'NLA' and ad is not None and ad.action is not None:
             keyed = bake.keyed_rotation_bones(ad.action, getattr(ad, "action_slot", None), names)
+            if not keyed and jk.stretch > 0.0:
+                keyed = bake.keyed_rotation_bones(ad.action, getattr(ad, "action_slot", None), names,
+                                                  bake.SCALE_PATH)
             if keyed:
                 err = ("Bones %s are keyed in the active action, which overrides NLA. Push the action down to NLA "
                        "or use Target: Action." % ", ".join(keyed[:5]))
@@ -435,20 +438,22 @@ class JIGGLEKIT_OT_bake(bpy.types.Operator):
         total = end - start + 1 + jk.bake_warmup
         wm.progress_begin(0, total)
         fail_at = self.fail_at if self.fail_at > -1000000 else None
+        rec = {}
         try:
             names, Q, lnames, L = bake.record_full(sc, arm, start, end, jk.bake_warmup,
-                                          progress=lambda k, _n: wm.progress_update(k), fail_at=fail_at)
+                                          progress=lambda k, _n: wm.progress_update(k), fail_at=fail_at, out=rec)
             t_sim = time.perf_counter() - t0
             frames = bake.key_frames(start, end, jk.bake_step)
             Qk = Q[[f - start for f in frames]]
             loc = (lnames, L[[f - start for f in frames]]) if L is not None else None
+            S = rec['scale'][[f - start for f in frames]] if 'scale' in rec else None
             tol = jk.bake_tolerance if jk.bake_reduce else None
             bid = bake.new_bake_id()
             if jk.bake_target == 'NLA':
-                info = bake.write_nla(arm, names, frames, Qk, bid, tol, loc)
+                info = bake.write_nla(arm, names, frames, Qk, bid, tol, loc, S)
                 msg = "Baked %d frames of %d bones to the NLA track \"%s\"." % (len(frames), len(names), bake.TRACK)
             else:
-                info = bake.write_action(arm, names, frames, Qk, tol, bake_id=bid, loc=loc)
+                info = bake.write_action(arm, names, frames, Qk, tol, bake_id=bid, loc=loc, scale=S)
                 msg = "Baked %d frames of %d bones into the action \"%s\"." % (len(frames), len(names),
                                                                                  info['action'])
             jk.bake_id = bid
@@ -463,7 +468,7 @@ class JIGGLEKIT_OT_bake(bpy.types.Operator):
         t_all = time.perf_counter() - t0
         msgs = [msg]
         if jk.bake_target == 'ACTION':
-            msgs.append("The old rotation keys of these bones were replaced. Undo restores them. Clear Bake "
+            msgs.append("The old rotation (and, with Squash & Stretch, scale) keys of these bones were replaced. Undo restores them. Clear Bake "
                         "removes the baked keys.")
         details = dict(action=info['action'], start=start, end=end)
         if limited:                                   # a limit of the Free edition, not an error: the bake is valid

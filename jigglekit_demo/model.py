@@ -122,13 +122,23 @@ ROT_FIX = "Turn on Inherit Rotation (Bone properties > Relations)."
 SCALE_FIX = "Set Inherit Scale to Full (Bone properties > Relations) or clear the parent's scale."
 
 
+def stretched_above(pb):
+    """A bone above holds a scale written by Squash & Stretch: its current pose says nothing about the rig."""
+    p = pb.parent
+    while p is not None:
+        if p.jigglekit.has_rest_scale:
+            return True
+        p = p.parent
+    return False
+
+
 def inherit_scale_issue(pb):
     """None when the bone's Inherit Scale mode gives the same pose as Full under its parent's current pose;
     else the reason as text ("Inherit Scale is Aligned and its parent Head is scaled non-uniformly")."""
     import numpy as np
     b = pb.bone
     mode = b.inherit_scale
-    if mode == 'FULL' or pb.parent is None:
+    if mode == 'FULL' or pb.parent is None or stretched_above(pb):
         return None
     M = np.array(pb.parent.matrix, dtype=np.float64)[:3, :3]
     sc = np.linalg.norm(M, axis=0)
@@ -269,7 +279,7 @@ def collect(ob, cap=True):
             notes.append(skip)
             idle.extend(names)
             continue
-        if nonuniform_above(ob, pbs[names[0]]):
+        if not stretched_above(pbs[names[0]]) and nonuniform_above(ob, pbs[names[0]]):
             notes.append("Non-uniform scale above bone %s: the result is approximate. Apply the scale." % names[0])
         for n, owner_name in ik_over(ob, names):
             notes.append("Bone %s is in the chain of the IK constraint on %s: IK overrides the jiggle. Jiggle "
@@ -374,6 +384,10 @@ def rebuild(ob):
         notes.insert(0, "%d duplicated IDs fixed%s." % (
             n_dup, (", new chains: " + ", ".join(new_chains)) if new_chains else ""))
     runtime.restore_rest(ob, c['idle'])
+    if jk.stretch <= 0.0 and not jk.bake_id:           # turned off: the bones get their own scale back
+        done = [runtime.restore_scale(ob, pb) for pb in ob.pose.bones if pb.jigglekit.chain_id]
+        if any(done):
+            runtime.tag(ob, 'DATA')
     if not c['chains']:
         if old is not None and getattr(old, 'from_props', False):
             runtime.RT.pop(runtime.key(ob), None)

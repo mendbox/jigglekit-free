@@ -22,6 +22,7 @@ import bpy
 import numpy as np
 
 from . import sim
+from . import squash
 
 RT = {}            # key(object) -> ArmRT (the pointer is checked too: rt.ptr)
 STATS = dict(pre_calls=0, post_calls=0)
@@ -181,6 +182,30 @@ class ArmRT:
         self.buf4 = np.zeros(self.n_pose * 4, dtype=np.float32)
         self.buf3 = np.zeros(self.n_pose * 3, dtype=np.float32)
         self.last_off = None
+        # squash and stretch. A chain with a bone whose Inherit Scale is not Full is left alone: its parent's
+        # scale cannot be divided out, and the chain would be refused at the next rebuild (inherit_scale_issue)
+        self.strain = squash.Strain(len(chains))
+        self.chain_of = np.array([ci for ci, c in enumerate(chains) for _n in c['bones']], dtype=np.int64)
+        self.chain_first = np.array([int(np.argmax(self.chain_of == ci)) for ci in range(len(chains))], dtype=np.int64)
+        self.chain_len = np.array([np.mean([pbs[n].bone.length for n in c['bones']]) for c in chains], dtype=np.float64)
+        where_i = {n: i for i, n in enumerate(sim_names)}
+        self.parent_i = np.array([where_i.get(pbs[n].parent.name, -1) if pbs[n].parent else -1 for n in sim_names],
+                                 dtype=np.int64)
+        self.can_stretch = np.array([all(pbs[m].bone.inherit_scale == 'FULL' for m in c['bones'])
+                                     for c in chains for _n in c['bones']], dtype=bool)
+        self.rel_R = np.array([(pbs[n].bone.parent.matrix_local.inverted() @ pbs[n].bone.matrix_local).to_3x3()
+                               if pbs[n].parent else pbs[n].bone.matrix_local.to_3x3() for n in sim_names],
+                              dtype=np.float64).reshape(-1, 3, 3)
+        self.remembered = False        # the authored scales are stored on the bones
+        # the user's scales: stored on the bone while the pose holds a written scale (saved with the file)
+        stored = [getattr(pbs[n], 'jigglekit', None) for n in sim_names]       # None: rig attached by code (tests)
+        self.rest_scale = np.array([tuple(j.rest_scale) if j is not None and j.has_rest_scale else tuple(pbs[n].scale)
+                                    for n, j in zip(sim_names, stored)], dtype=np.float32).reshape(-1, 3)
+        self.scaled = any(j is not None and j.has_rest_scale for j in stored)   # the pose scale has to be put back
+        self.last_scale = None         # factors on the authored scale of the last frame, (N,3)
+        self.base_scale = None         # authored (possibly animated) scale of the last frame read, (N,3)
+        self.hist_s = {}               # integer frame -> factors, beside hist (sub-frames)
+        self.record_scale = {}
         self.last_loc = None           # Shift: the bone locations written for the last frame (absolute)
         self.record_loc = {}
         self.last_frame = None
@@ -330,6 +355,7 @@ class ArmRT:
             self.last_written = old.last_written
             keep = ~self.rest_loc_has           # not stored: the location the first runtime saw, never a shifted one
             self.rest_loc[keep] = old.rest_loc[keep]
+            self.strain = old.strain
         self.sim_ms = old.sim_ms
         self.timings = old.timings
         self.errors = old.errors
@@ -392,7 +418,7 @@ class ArmRT:
 
     # ------------------------------------------------------------------------------------------------ writing
 
-    def write(self, ob, q, loc=None):
+    def write(self, ob, q, loc=None, scale=None):
         """q: rotations of the simulated bones. loc: their locations (absolute) when Shift is on; None = the rest
         locations. Without Shift the location of a bone is never touched."""
         pbs = ob.pose.bones
@@ -407,7 +433,34 @@ class ArmRT:
             Lc[sh] = (self.rest_loc if loc is None else loc)[self.model.shift_idx]
             pbs.foreach_set("location", self.buf3)
         self.last_written = Q[self.sim_idx]            # fancy index: a copy
+        if scale is not None or self.scaled:
+            if scale is not None and not self.remembered:
+                self.remember_scale(pbs)
+            pbs.foreach_get("scale", self.buf3)
+            S = self.buf3.reshape(-1, 3)
+            idx = self.sim_idx[self.can_stretch]       # other bones keep their scale channel untouched
+            if scale is None:
+                S[idx] = self.rest_scale[self.can_stretch]
+            else:                                  # base: the authored scale of this frame (it may be animated)
+                base = self.rest_scale if self.base_scale is None else self.base_scale
+                S[idx] = (base * scale)[self.can_stretch]
+            pbs.foreach_set("scale", self.buf3)
+            self.scaled = scale is not None
         tag(ob, self.tag)
+
+    def remember_scale(self, pbs):
+        """Before the first scale written to a bone: store its own scale on it, so that disable, chain removal
+        and a file saved in mid-swing get it back."""
+        for i, n in enumerate(self.sim_names):
+            jb = pbs[n].jigglekit
+            if not jb.has_rest_scale:
+                jb.rest_scale = tuple(float(x) for x in self.rest_scale[i])
+                jb.has_rest_scale = True
+        self.remembered = True
+
+    def unscaled(self, ob):
+        """The pose without the written scales, the stored ones kept: what a file is saved with."""
+        self.write(ob, self.last_written if self.last_written is not None else self.rest_q, self.last_loc, None)
 
     def write_rest(self, ob):
         t0 = time.perf_counter()
@@ -430,7 +483,7 @@ class ArmRT:
             if q is not None:
                 if getattr(depsgraph, 'mode', 'VIEWPORT') == 'RENDER':
                     flush_animation(ob, ob.evaluated_get(depsgraph))
-                self.write(ob, q, self.last_loc)
+                self.write(ob, q, self.last_loc, self.subframe_scale(f, sub))
             return
         t0 = time.perf_counter()
         fr = self.read(scene, ob.evaluated_get(depsgraph), depsgraph)
@@ -443,12 +496,18 @@ class ArmRT:
         t1 = time.perf_counter()
         last = self.last_frame
         restored = False
+        cached = None                                 # strain of a cached frame
+        stepped = False
+        if ob.jigglekit.stretch > 0.0:                # the channel, not the matrix: a negative scale keeps its sign
+            ob.evaluated_get(depsgraph).pose.bones.foreach_get("scale", self.buf3)
+            self.base_scale = self.buf3.reshape(-1, 3)[self.sim_idx].copy()
         off = None                                    # Shift: offsets of the bone locations of this frame
         if last is not None and f == last and self.last_q is not None and sig == self.last_sig:
             q = self.last_q
             off = self.last_off
             restored = True
         elif last is not None and 1 <= f - last <= self.max_catchup and (self.recording or f > scene.frame_start):
+            stepped = True
             q = sim.step(self.model, self.state, fr, n_frames=f - last)
             off = self.state.loc_out.copy()
         else:
@@ -459,6 +518,7 @@ class ArmRT:
                 q = self.restore(ent, fr)
                 off = self.state.loc_out.copy()
                 restored = True
+                cached = ent[6]
                 self.cache_hits += 1
             else:
                 q = sim.reset(self.model, self.state, fr)
@@ -466,30 +526,68 @@ class ArmRT:
                 self.resets += 1
                 if not self.root_checked:
                     self.check_roots(fr)
+            self.hist_s.clear()
             self.hist.clear()                         # a jump: the neighbours of this frame are not known
         t2 = time.perf_counter()
+        scale = self.squash_scale(ob, fr, f - last if stepped else 0, q, restored, cached)
         if not restored:
             self.contacts_total += self.state.contacts
             if self.recording:
                 self.record[f] = np.array(q, dtype=np.float64)
                 if self.model.has_shift:
                     self.record_loc[f] = fr.banim[:, :3, 3] + off
+                if scale is not None:
+                    self.record_scale[f] = self.base_scale.astype(np.float64) * scale
             elif self.use_cache:
                 self.store(f, sig, q)
         if getattr(depsgraph, 'mode', 'VIEWPORT') == 'RENDER':
             flush_animation(ob, ob.evaluated_get(depsgraph))
         loc = (fr.banim[:, :3, 3] + off) if self.model.has_shift else None
-        self.write(ob, q, loc)
+        self.write(ob, q, loc, scale)
         self.last_loc, self.last_off = loc, off
         t3 = time.perf_counter()
         self.hist[f] = np.array(q, dtype=np.float64)
+        if scale is not None:
+            self.hist_s[f] = scale
         while len(self.hist) > HIST_FRAMES:
+            self.hist_s.pop(min(self.hist), None)
             del self.hist[min(self.hist)]
         self.last_frame = f
         self.last_q = q
         self.last_sig = sig
         self.timings.append((t1 - t0, t2 - t1, t3 - t2))
         self.sim_ms.append(1000.0 * (t2 - t1))
+
+    def squash_scale(self, ob, fr, n, q, restored, cached=None):
+        """Scale factors (N,3) on the authored bone scales for this frame, or None when Stretch is off. n: frames
+        the solver stepped, 0 = it restarted. q: the rotations of this frame. cached: (factors, strain state) of a
+        cached frame."""
+        amount = ob.jigglekit.stretch
+        if amount <= 0.0 or not self.can_stretch.any():
+            self.last_scale = None
+            self.strain.reset()
+            return None
+        if restored:
+            if cached is not None:
+                self.last_scale = cached[0].astype(np.float64)
+                self.strain.load(cached[1])
+            return self.last_scale
+        if not n:
+            self.strain.reset()
+        i = self.chain_first                           # root head and the animated direction: the body's motion
+        arm = self.state.T[i] - self.state.H[i]
+        axis = arm / np.maximum(np.linalg.norm(arm, axis=1), 1e-9)[:, None]
+        e = self.strain.step(self.state.H[i], axis, self.chain_len * fr.scale,
+                             fr.time_scale * max(n, 1) / fr.fps, amount=amount)
+        want = squash.scale_of(np.where(self.can_stretch, e[self.chain_of], 0.0))
+        self.last_scale = squash.local_scale(want, self.parent_i, self.rel_R, q)
+        return self.last_scale
+
+    def subframe_scale(self, f, sub):
+        a, b = self.hist_s.get(f), self.hist_s.get(f + 1)
+        if a is None or b is None:
+            return a if a is not None else b
+        return a + (b - a) * sub
 
     def subframe_q(self, f, sub):
         """Rotations for the time f + sub (0 < sub < 1) from the computed integer frames: a normalised blend of
@@ -511,7 +609,8 @@ class ArmRT:
         else:
             q = self.last_q if self.last_frame == f else None
         if q is not None:
-            self.write(ob, q, self.last_loc)
+            self.write(ob, q, self.last_loc,
+                       self.subframe_scale(f, sub) if sub != 0.0 else self.last_scale)
 
     def check_roots(self, fr):
         """Spec 7: a chain root inside a collider gets a note in Result (the particle may stick; nothing fails)."""
@@ -543,13 +642,14 @@ class ArmRT:
         c[f] = (sig, np.asarray(q, dtype=np.float32), st.P.astype(np.float32), st.V.astype(np.float32),
                 st.Tprev.astype(np.float32),
                 (st.loc_out.copy(), st.O.copy(), st.Ov.copy(), st.hp.copy(), st.hpp.copy()) if self.model.has_shift
-                else None)
+                else None,
+                None if self.last_scale is None else (self.last_scale.astype(np.float32), self.strain.save()))
         while len(c) > self.cache_max:
             del c[next(iter(c))]                        # oldest first
 
     def restore(self, ent, fr):
         """Pose and swing state of a cached frame (float32 copy): playing on from it continues the swing."""
-        _sig, q, P, V, T, sh = ent
+        _sig, q, P, V, T, sh, _scale = ent
         st = self.state
         if sh is not None:
             st.loc_out, st.O, st.Ov, st.hp, st.hpp = (x.copy() for x in sh)
@@ -617,6 +717,8 @@ def reset_all():
         rt.last_q = None
         rt.cache.clear()
         rt.hist.clear()
+        rt.hist_s.clear()
+        rt.strain.reset()
 
 
 def anim_changed():
@@ -637,8 +739,22 @@ def restore_rest(ob, names):
             if pb.jigglekit.has_rest_loc:
                 pb.location = tuple(pb.jigglekit.rest_loc)
             done = True
+        if pb is not None and restore_scale(ob, pb):
+            done = True
     if done:
         tag(ob, 'DATA')
+
+
+def restore_scale(ob, pb):
+    """Give a bone its own scale back. The stored value is dropped, unless a bake holds scale keys: Clear Bake
+    needs it (the pose then still shows the last baked frame)."""
+    jb = pb.jigglekit
+    if not jb.has_rest_scale:
+        return False
+    pb.scale = tuple(jb.rest_scale)
+    if not ob.jigglekit.bake_id:
+        jb.has_rest_scale = False
+    return True
 
 
 def stale(rt, ob):
@@ -660,6 +776,23 @@ def written(ob):
     return {n: rt.last_written[i].astype(np.float64) for i, n in enumerate(rt.sim_names)}
 
 
+def scales_for_save(before):
+    """save_pre: the authored scales into the pose; save_post: the simulated ones back."""
+    for ob in bpy.data.objects:
+        if ob.type != 'ARMATURE' or ob.pose is None:
+            continue
+        rt = RT.get(key(ob))
+        if rt is None or rt.ptr != ob.as_pointer():
+            continue
+        try:
+            if before and rt.scaled:
+                rt.unscaled(ob)
+            elif not before and rt.last_scale is not None and rt.last_q is not None:
+                rt.write(ob, rt.last_q, rt.last_loc, rt.last_scale)
+        except Exception as e:  # noqa: BLE001  a save must not fail
+            print("JiggleKit: scale at save failed on %s: %r" % (ob.name, e))
+
+
 def restore_all():
     """Every simulated bone back to its rest rotation (the add-on is being disabled: without this the bones
     would stay in the middle of a swing and that pose would be saved with the file)."""
@@ -671,6 +804,8 @@ def restore_all():
             continue
         try:
             rt.write(ob, rt.rest_q, None)
+            for n in rt.sim_names:
+                restore_scale(ob, ob.pose.bones[n])
         except Exception as e:  # noqa: BLE001
             print("JiggleKit: restore failed on %s: %r" % (ob.name, e))
 
@@ -778,6 +913,8 @@ def _failed(rt, ob, scene, e):
     rt.last_frame = None
     rt.last_q = None
     rt.hist.clear()
+    rt.hist_s.clear()
+    rt.strain.reset()
 
 
 def frame_pre(scene, depsgraph=None):

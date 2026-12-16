@@ -74,7 +74,20 @@ def on_reset(*_args):
                     size.set_value(c.size_obj, c.size_key, c.size)
 
 
+@persistent
+def on_save_pre(*_args):
+    """A file is never saved with a scale the simulation wrote: without the add-on it would stay deformed."""
+    runtime.scales_for_save(True)
+
+
+@persistent
+def on_save_post(*_args):
+    runtime.scales_for_save(False)
+
+
 _PAIRS = (
+    ("save_pre", on_save_pre),
+    ("save_post", on_save_post),
     ("frame_change_pre", on_frame_pre),
     ("frame_change_post", on_frame_post),
     ("depsgraph_update_post", on_depsgraph),
