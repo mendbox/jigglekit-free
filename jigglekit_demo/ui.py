@@ -10,6 +10,7 @@ import textwrap
 
 import bpy
 
+from . import feedback
 from . import bake, model, presets, props, runtime
 from .const import DEMO_BAKE_FRAMES, DEMO_BONE_LIMIT, EDITION, RESULT, TAB
 from .create_ops import active_chain
@@ -76,6 +77,7 @@ class JIGGLEKIT_PT_main(_Panel, bpy.types.Panel):
     bl_label = "JiggleKit"
     bl_idname = "JIGGLEKIT_PT_main"
 
+    @feedback.below
     def draw(self, context):
         layout = self.layout
         if EDITION == 'DEMO':
