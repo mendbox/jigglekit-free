@@ -10,7 +10,7 @@ import textwrap
 
 import bpy
 
-from . import feedback
+from . import feedback, upsell
 from . import bake, model, presets, props, runtime
 from .const import DEMO_BAKE_FRAMES, DEMO_BONE_LIMIT, EDITION, RESULT, TAB
 from .create_ops import active_chain
@@ -83,7 +83,8 @@ class JIGGLEKIT_PT_main(_Panel, bpy.types.Panel):
         if EDITION == 'DEMO':
             box = layout.box()
             box.label(text="Free version: %d bones" % DEMO_BONE_LIMIT, icon='INFO')
-            box.operator("wm.url_open", text="Get full version").url = STORE_URL
+            upsell.draw_locked(layout, "Locked", "LOCKED", ("Unlimited Bones", "Unlimited Bake Length"))
+            upsell.draw_full(layout)
         arm = context_armature(context)
         if arm is None:
             ob = context.active_object
@@ -304,7 +305,7 @@ class JIGGLEKIT_PT_bake(_Sub, bpy.types.Panel):
                         "be baked." % (DEMO_BAKE_FRAMES, asked, DEMO_BAKE_FRAMES), icon='INFO', indent=3)
             else:
                 box.label(text="Free version: bake up to %d frames" % DEMO_BAKE_FRAMES, icon='INFO')
-            box.operator("wm.url_open", text="Full version: unlimited").url = STORE_URL
+            upsell.draw_full(box)
         # one button per row: side by side "Bake to Keyframes" was cut ("Bake to Keyfra...") at the default width
         col = layout.column(align=True)
         col.scale_y = 1.3
@@ -394,6 +395,8 @@ class JIGGLEKIT_PT_result(_Sub, bpy.types.Panel):
 CLASSES = (JIGGLEKIT_UL_chains, JIGGLEKIT_UL_colliders, JIGGLEKIT_PT_main, JIGGLEKIT_PT_create,
            JIGGLEKIT_PT_chains, JIGGLEKIT_PT_colliders, JIGGLEKIT_PT_bake, JIGGLEKIT_PT_advanced,
            JIGGLEKIT_PT_result)
+CLASSES = upsell.classes + CLASSES
+
 
 
 def register():
